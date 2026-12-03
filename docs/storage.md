@@ -183,6 +183,16 @@ Read behaviour that experiments have to plan for (**[Observed]**, experiments
   95% of a cache's misses read in 1 to 2 ms instead of 26 ms). Give every
   configuration its own seed base, or enough unrelated traffic in between,
   and say which.
+- **Other seeds do not make runs independent of the storage state.** With
+  40 jobs on the full dataset a run of 20 minutes reads most of the
+  dataset once, and the storage servers keep 593 GiB of it in memory (84.7
+  GiB of file cache per server, seen on five servers on 2026-11-25). In
+  `2026-11-24-large-scale-cache-evaluation` the first run of a series
+  found none of 200 sampled files in that memory and the four later runs,
+  with other seeds, 21% to 28%; the first direct run delivered 12% less
+  than its repeat. Warm the storage with an unmeasured run first, or
+  repeat the first configuration at the end, and record the state before
+  every run.
 - **Other users' reads share the disks.** On the evening of 2026-11-24
   they were 0.22 to 0.34 GB/s, a quarter to a third of the cold supply.
   Record the BeeGFS servers' statistics before every run. Reading with

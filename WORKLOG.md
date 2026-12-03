@@ -22,6 +22,893 @@ actually done and actually verified. If something was not checked, say so.
 
 ---
 
+## 2026-12-03 — Capacity validation: the background load persists; reported (no run)
+
+- **Date:** 2026-12-03, 10:10 to 10:35.
+- **Objective:** Look at the launch conditions after the limit of last
+  night's largest reading job array (09:54), as planned; report to the
+  user if the load persists (the user's rule of 00:55).
+- **Changes:** None to code. Two minutes of disk counters on the five
+  idle storage servers (monitors `cond-20261203-1020`, stopped). The
+  watcher runs again, until 22:30, and ends by itself when other users
+  read less than 0.10 GB/s in two consecutive checks.
+- **Files affected:** the experiment's `plan.md` (section 10), this
+  file, `docs/decisions.md` (D016), `CLAUDE.md`; raw: `conditions.csv`
+  and `mon/cond-20261203-1020/` under the experiment's result root.
+- **Verification performed:** [Observed] 56 checks from 01:05 to 10:06:
+  other users read 0.47 to 1.70 GB/s (median 0.82), never below 0.10;
+  19 to 33 listed client nodes idle; c28's job has 62 hours left. At
+  10:16 six nodes read 0.13 to 0.19 GB/s each (0.97 GB/s together),
+  each under one 12-hour job started at 06:18, 07:27, or 10:05 today
+  (limits 18:18 to 22:05); last night's arrays have ended, so the load
+  is submitted in batches. Data disks of c11 to c15: 0.0 MB/s for two
+  minutes, so these reads are answered from the servers' memory.
+  Active file lists 27 to 45 GiB of about 85 GiB per server. This
+  project read nothing (counter 52,116.0 GB); no job of this project
+  is left except the holder on c28.
+- **Results:** No run. Conditions 1 and 3 hold, condition 2 does not,
+  and nothing in the queue says when it will. The threshold was not
+  changed. [Analytical bound] The foreign hot set holds at most a third
+  to a half of the servers' memory (the active list); how much is not
+  measured. The predictions assume the servers' memory holds this
+  dataset alone.
+- **Open questions:** (1) The user's decision: keep waiting at 0.10
+  GB/s, or run under a memory-served background load with a relaxed
+  threshold. (2) Checked and closed [Observed]: the node epilog read
+  on c28 (`drop_caches` when a user's last job on a node ends) does not
+  empty the storage servers' file cache: nine minutes after this
+  project's monitors ended on c12 to c15, Slurm's `FreeMem` there was
+  lower than before (0.4 to 38.7 GiB), not about 85 GiB. (3) c16 has a
+  new foreign job until 2026-12-04, 06:51, and c11 got one at 10:28;
+  which servers can carry counters changes within hours.
+- **Decision of the user (about 11:55):** option A. The threshold
+  stays at 0.10 GB/s, plan and budget stay; wait for a window with
+  Slurm time, client nodes, and disk monitoring coverage; report again
+  on the morning of 2026-12-04 before any relaxing; nothing new while
+  waiting (no experiment, mechanism, or storage optimization).
+- **Next steps:** Wait for a low window (the watcher ends by itself at
+  one); then check the conditions and the storage servers and start
+  the series as approved. Report the conditions on the morning of
+  2026-12-04 if no window came.
+
+## 2026-12-03 — Capacity validation: waiting for the launch conditions (no run)
+
+- **Date:** 2026-12-03, 00:55 to 01:10.
+- **Objective:** The user's instruction after the report of 2026-12-02:
+  keep the plan and the total of 6.5 TB (the 48.4 GB included); wait
+  until the three launch conditions hold; prefer low external storage
+  traffic and disk counters on six storage servers; keep the threshold
+  of 0.10 GB/s and report before relaxing it if the background load
+  persists; no further implementation.
+- **Changes:** `wait_conditions.sh` in the experiment's directory (logs
+  the conditions every ten minutes; starts and holds nothing). No
+  tracked code.
+- **Files affected:** the experiment's `plan.md` (section 10), this
+  file, `docs/decisions.md` (D016), `CLAUDE.md`.
+- **Verification performed:** read-only checks at 00:59 to 01:06: c28's
+  new holding job runs until 2026-12-06, 00:09:47; 20 to 21 listed
+  client nodes idle; other users read 1.53 to 1.63 GB/s from BeeGFS
+  (three 60-s samples), most of it from one job array on eleven nodes
+  (limit 09:54 today); storage servers c13 to c15 idle, c11, c16, c17
+  until 06:25, 13:12, 14:00 today, c12 until 00:33 on 2026-12-04. The
+  watcher was run once.
+- **Results:** No run. Conditions 1 and 3 hold, condition 2 does not.
+- **Open questions:** Whether the background load ends with its jobs'
+  limits or is submitted again; one reader's node carries a job with a
+  limit on 2026-12-10.
+- **Next steps:** Look again after 09:54; aim at a start shortly after
+  14:00 today with counters on six storage servers (c11, c13 to c17) if
+  the three conditions hold then; report to the user if the load
+  persists.
+
+## 2026-12-02 — Capacity validation approved (6.5 TB); not started: Slurm time, foreign BeeGFS load, client nodes; rehearsal passed
+
+- **Date:** 2026-12-02, 23:10 to 23:50.
+- **Objective:** The user approved option A for
+  `2026-12-02-capacity-scaling-validation` ("E017"): a hard limit of 6.5
+  TB, preparation, validation, and conditional extensions included;
+  complete cycles for known order; the direct reference stays;
+  "Ensure sufficient Slurm time before starting"; no new mechanism.
+- **Changes:** No tracked code. In the experiment's directory:
+  `run_series.sh` got two start gates (this user's running job on c28
+  must have `MIN` + 15 minutes left; other users' BeeGFS read rate over
+  60 s must be below `OTHERS_MAX`, default 0.10 GB/s, my choice), the
+  option `REHEARSAL_ONLY=1`, and default `MIN` 180; `env.sh` takes
+  another results directory (`E017_ROOT`); `hold.sh` waits 6 minutes for
+  its job. Recorded: the approval in D016 (item 5), the plan's log, the
+  index row, `CLAUDE.md`; the epilog of c28 in `hardware/c28.md`.
+- **Files affected:** `docs/decisions.md`, `docs/experiments/INDEX.md`,
+  `hardware/c28.md`, `CLAUDE.md`, this file; local, not tracked: the
+  experiment's `plan.md` (section 10), `summary.md` (7.5), `metadata.json`,
+  scripts; BeeGFS: `results/2026-12-02-capacity-scaling-validation/prerehearsal-20261202/`.
+  Nothing committed or pushed.
+- **Verification performed:** (1) Read-only checks at 23:11 to 23:22:
+  `squeue` (58 minutes left on c28's holding job, limit 00:09:43), the
+  node's epilog script (kills every process of the user on the node
+  when the user's last job there ends), other users' read rate (1.65
+  GB/s over 60 s; 0.01 GB/s in the `userstats.csv` of the 64 GiB runs),
+  idle listed client nodes (17 of 39). (2) Both gates on their refusal
+  path, as the conditions stood. (3) **The rehearsal alone on hardware**
+  (23:20:58 to 23:28:35; 20 held nodes, disk counters on c12 to c15):
+  40 of 40 direct jobs, read logs match; the cache run of 4 jobs ended
+  by `controller.sh` through the stop file after its extension path,
+  3,372 requests, 0 decisions differing from the simulator's; clean-up
+  complete (no job left, no DAX mapping). **Not verified:** the timed
+  part of the series (item loop, the rule for static pinning on
+  hardware); the cache client of c41, c42, c43, c71.
+- **Results:** **No timed run was made.** **[Observed]** The other
+  users' reads were answered from the storage servers' memory: the data
+  disks of c12 to c15 read 0 MB/s before this experiment's jobs started
+  (every server answered about 0.24 GB/s) and 100 to 110 MB/s each
+  during the rehearsal's 40 direct jobs. Read by this experiment so
+  far: 48.4 GB of 6,500 (counter 52,116.0 GB).
+- **Open questions:** How much of the storage servers' memory the
+  foreign hot set holds, and what its requests cost a run (worker
+  threads); neither is measured. Whether the foreign jobs end with
+  their limits (03:54, 09:54, and 13:02 to 22:41 on 2026-12-03).
+- **Next steps:** Start the series on c28 inside the next holding job
+  (from 00:09:43 on 2026-12-03, 3 days) when the gates pass and 20
+  listed client nodes are idle: `BASE_GB=52067.6 LIMIT_GB=6500
+  ./run_series.sh`. If other users still read at a high rate, the user
+  decides whether a timed run is made under it. Disk counters on six of
+  seven storage servers would be possible after about 14:00 on
+  2026-12-03 if no new job takes c16 and c17.
+
+## 2026-12-02 — Plan and budget for capacity validation at 256 GiB; D014 deferred (no hardware run)
+
+- **Date:** 2026-12-02, 20:10 to 20:40
+- **Objective:** The user's task sheet "E017": plan and prepare the
+  validation of capacity scaling from 64 GiB to 256 GiB on the
+  client-side read path (static pinning and known order at 256 GiB, the
+  64 GiB runs of the afternoon as reference); find the minimum effective
+  duration of each configuration from the time series of
+  `2026-11-25-steady-state-cache-evaluation`; give a revised plan and
+  budget for approval before any launch; record the decisions.
+- **Changes:** New experiment directory
+  `2026-12-02-capacity-scaling-validation` (untracked): `plan.md`
+  (hypotheses V1 to V8, predictions, end rules, budget), `summary.md`
+  (status planned), `metadata.json`, `predictions.md`; a predictor
+  (`predict.py`: the prototype's policy classes and the model of the
+  storage servers' memory, with the jobs' rate set every 5 s by an
+  assumed disk rate) and `plan_numbers.py`; the series script
+  `run_series.sh` with run ends set by progress (`controller.sh`), an
+  offline test of it (`test_controller.sh`), and the rehearsal check;
+  copies of the helper scripts of the afternoon (`quick_last.py` now
+  uses a run's real end). Tracked documents: decisions (D014 deferred;
+  new D016), experiment index, experiment plan, research questions
+  (status, revision log), research idea (one clause), `CLAUDE.md`.
+  **No tracked code changed. Nothing committed.**
+- **Files affected:** `docs/decisions.md`, `docs/experiments/INDEX.md`,
+  `docs/experiment_plan.md`, `docs/research_questions.md`,
+  `docs/research_idea.md`, `CLAUDE.md`, this file;
+  `experimental_results/2026-12-02-capacity-scaling-validation/`
+  (local); `$CXL_TRAINING_DATA_ROOT/results/2026-12-02-capacity-scaling-validation/sim/`
+  (2.9 MB of simulation output).
+- **Verification performed:** (1) The predictor against the measured 64
+  GiB series of the afternoon, each run at its measured disk rate: 2% to
+  6% high in samples/s (356 / 388 against 344 / 366 for the direct run,
+  whole run / last 600 s; 460 / 471 against 443 / 460 for static
+  pinning; 471 / 472 against 456 / 463 for known order), within 0.02 MB
+  in disk reads per sample for the two cache runs. (2)
+  `test_controller.sh`: six cases on made-up timeline and budget files,
+  all pass, after two faults it found were fixed (mark times passed
+  with six significant digits; a failed comparison treated as "the
+  cycles differ", which would have granted an extension). (3) Syntax of
+  the series script; the quick summary on the known-order run of the
+  afternoon (ended by its stop file): 462.6 samples/s in its last ten
+  minutes, as the analysis. **Not verified:** the series script as a
+  whole (it needs the hardware; its rehearsal is the test); anything at
+  256 GiB on the client-side path under 40 jobs.
+- **Results:**
+  - **[Observed, 2026-11-26/27, old read path; analysis of existing
+    series]** Static pinning at 256 GiB came within 2% of its final
+    level from minute 19, after 1.24 TB of BeeGFS reads (the storage
+    servers' memory adapting to the pinned set; at 64 GiB this
+    afternoon: minute 18, 1.32 TB). Cut at 25 minutes, its last ten
+    minutes are 2.2% low; at 30 minutes 1.3%; at 35 minutes 0.8%. Known
+    order: first trough after 1.11 N requests (N = 524,288), then cycles
+    of 0.69 N requests; whole-cycle means 605.5, 599.0, 604.0, 600.5
+    samples/s; any window of one period is within about 1% of the
+    level, five-minute windows range from 572 to 636.
+  - **[Simulated, with an analytical closure for the rate]** At 256 GiB
+    and an assumed disk rate of 0.77 GB/s: static pinning 604 to 607
+    samples/s (hits 15.1%, servers' memory 48% of the BeeGFS bytes, 1.27
+    MB of disk reads per sample); known order 598 and 590 samples/s in
+    its two cycles (hits 49.0% and 49.4%, servers' memory 13% and 11%,
+    1.29 and 1.30 MB), storing 40.6% of its requests; a direct run after
+    them 450 to 458 samples/s from its second minute (1.70 MB). Known
+    order's troughs fall at the same request counts for every disk rate
+    and start state, so it reads 2.19 TB to the end of its second cycle
+    whatever the rate. Static pinning's level does not depend on the
+    state of the servers' memory before the series; known order's does
+    if it runs first (4%): order static pinning, known order, direct.
+  - **Budget [Simulated]:** 5.2 to 5.5 TB expected for the base plan
+    (static pinning 2.4 to 2.6, known order 2.2, direct 0.6 to 0.7,
+    preparation 0.05); at most 5.65 TB without an extension. The 4.2 TB
+    of the afternoon's proposal was too small.
+  - No hardware run. This user's BeeGFS counter: 52,067.6 GB at 20:35,
+    as after the afternoon's series.
+- **Open questions:** Whether the model's low servers' memory share
+  behind known order at 256 GiB (8% predicted against 14% to 19%
+  measured on the old path) holds on the new path: it decides whether
+  known order or static pinning reads less from disk. The disk rate per
+  configuration is not modelled. The state of the storage servers when
+  the series runs (at 20:15 four of seven were idle for disk counters).
+- **Next steps:** The user's decision on the read limit (6.5 TB with
+  two conditional extensions, recommended; 5.7 TB without them; 5.0 TB
+  without the direct reference). Then `BASE_GB=<counter>
+  LIMIT_GB=<approved> ./run_series.sh` on c28 (about 1 h 50 min), the
+  analysis against V1 to V8, and after it the plan for real GPU
+  training (D016).
+
+## 2026-12-02 — Capacity at 64 GiB on hardware; read times as a residency signal; a refined complementary rule
+
+- **Date:** 2026-12-02, 14:36 to 17:00 (plan 14:40 to 14:58; hardware
+  series 14:58 to 16:29; simulations 15:06 to 15:15 and 16:40 to 16:54)
+- **Objective:** The user's task sheet "E016": validate the capacity
+  predictions with the full dataset, 40 emulated jobs, and a 64 GiB CXL
+  cache on the read path of 2026-12-01 (direct BeeGFS 15 min, static
+  pinning 30 min, known order 35 min); record the latency of every
+  client-side BeeGFS read and find out whether it tells memory-served
+  from disk-served reads under load, with controlled warm and cold
+  samples, the disk counters, and a replay of the complementary rule's
+  reach estimator; refine the rule in simulation within limits; keep
+  everything inside 5.3 TB of BeeGFS reads; answer four questions
+  (capacity predictions, runtime residency, practicality of the rule,
+  next hardware experiment). No policy in the prototype.
+- **Changes:** New experiment directory
+  `2026-12-02-capacity-scaling-runtime-residency` (untracked): plan with
+  hypotheses C1 to C7, R1 to R7, S1 to S4 and the model's predictions,
+  all written before the series; summary; metadata; result tables; four
+  figures; scripts (series with a budget watchdog, probe of controlled
+  reads, stripe-target query, analysis, estimator replay, two refined
+  rules as subclasses kept in that directory, simulation driver and
+  matrix). **Tracked code:** `benchmarks/train_io/cosmoflow_io.py` got
+  two options, both off by default: `--read-log` (start and time of
+  every file read of the direct pipeline, two timestamps around the
+  unchanged `tf.io.read_file`) and `--stop-file` (a job ends early with
+  its logs written). `simulator/` and `system/` are unchanged; the cache
+  server loads no new policy. Tracked documents: index row; decisions
+  D014 (evidence and a changed recommendation; still open) and D015
+  (new); `docs/experiment_plan.md` (state after the experiment; item 1
+  of the hardware list done); `docs/research_questions.md` (status
+  table, evidence, revision log); `docs/research_idea.md`,
+  `docs/project_overview.md`, `README.md`, `CLAUDE.md`,
+  `benchmarks/train_io/README.md`, `hardware/c28.md`, `hardware/c39.md`.
+- **Files affected:** as listed; raw results under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-12-02-capacity-scaling-runtime-residency/`
+  (job logs, server logs, monitors, probe, stripe targets, simulation
+  results). `/dev/dax1.0`, bytes [0, 72,211,234,816), was mapped and
+  written by the cache server (standing rule of 2026-11-24; no process
+  mapped a DAX device before the series or after it). Slurm: one hold
+  job on 21 client nodes and one monitor job on each of c12 to c15 from
+  14:58 to 16:29, all released; short one-task jobs for node facts. Read
+  only: the dataset (training split by the jobs, 7,158 files of the
+  test split by the probe), the model and request sequence of
+  2026-12-01, the rule of 2026-12-02.
+- **Verification performed:** Rehearsal before the series: the 20 jobs
+  with a read log delivered 0.997 of what the 20 without delivered, and
+  every read log names files of its job's order; the stop file ended
+  four jobs with their logs after 61 s. Both cache runs replayed through
+  the simulator with the whole announced orders: 0 differing decisions
+  in 801,371 and 902,182 requests; every admitted file read by a client
+  node and taken by the server (20,165 and 338,518 PUTs); 0 data-plane
+  errors; no miss read by c28. All runs 40 of 40 jobs, no error line.
+  The budget: counter read every 10 s; the watchdog ended known order at
+  5,244.6 GB, 121 s before its planned end; the experiment read 5,248.0
+  GB of the 5,300 allowed (counter 46,819.5 to 52,067.5 GB). The refined rules
+  were tried on a small workload before the matrix; 193 simulation runs
+  and 4 diagnostic runs, none failed (a first start failed at once for
+  every run because the runner did not pass the name; corrected). The
+  70 unit tests pass. Cleanup confirmed: nodes and monitors released, no
+  DAX mapping, local scratch files removed. **Not verified:** the two
+  harness options have no unit test (they need TensorFlow and files);
+  the sum estimates found in exploration on any other night; anything
+  of a complementary rule on real storage.
+- **Results:** Part 1 **[real hardware, emulated demand, one run each]**
+  against predictions **[simulation, made before the runs]**: static
+  pinning 459.9 and known order 462.7 samples/s in their last ten
+  minutes (672 asked for); disk reads per 2.90 MB sample 1.62 and 1.68
+  MB (predicted 1.60 and 1.67); requests from the cache 3.7% and 26.2%
+  (3.7%; 25.9% to 26.4%); servers' memory share 42.0% and 21.4% (42.5%;
+  22.0% to 22.4%); known order's cycle 6.0 min (6 to 7). Disk rate 0.75
+  to 0.79 GB/s under direct reads and both policies. Direct BeeGFS: 344
+  samples/s over 15 minutes, 384 in the last three, not steady (the
+  servers' memory was filling). **[Analytical]** a 64 GiB cache buys 1%
+  to 2%. Part 2 **[real hardware]**: read of a 2.9 MB file from the
+  servers' memory 3.1 ms without load and 276 to 367 ms under 40 jobs;
+  from disk 34 ms and 478 to 567 ms; the best threshold is wrong for 60%
+  to 67% of one kind or the other, also with the queue lengths known.
+  The estimator's reach from read times: 0.002 to 0.82 N by threshold.
+  Sums: probe-referenced mixture 8 to 16 points off the counters (the
+  planned estimate, refuted); with the jobs' own reference classes 2 to
+  4 points per five minutes behind direct reads and static pinning,
+  impossible behind known order; from throughput alone 2 points
+  (exploration). Retention of a file read once: 0.32 to 0.35 N, the
+  model within 0.02 to 0.05 N. Part 3 **[simulation]**: `exp` below the
+  rule of 2026-12-02 in 51 of 60 cells, main set -4.2%, -8.2%, -13.3%,
+  -20.7%; fails the consistency criterion in 4 cells, `free` in 8; with
+  outcomes wrong at the measured rates 56% to 94% of the saving stays
+  at 256 GiB; policy CPU +0.9% to +1.9% against known order.
+  Hypotheses: C1, C3, C4, C5, R1, R2, R5, S2, S3, S4 supported; C2
+  supported for the cache runs; C6 and C7 in part; R3, R4, R7, S1
+  refuted; R6 not supported. **No complementary rule is proposed for
+  the prototype.**
+- **Open questions:** A steady direct reference at 64 GiB. Capacity on
+  hardware at a second point of the equal read path, and the lead of
+  known order over static pinning there. Why `exp` loses 38% with two
+  jobs in the first epoch at 512 GiB. Whether a sum-based signal works
+  in a closed loop, behind a rule that leaves short re-reads to BeeGFS.
+  Whether the model's bias behind known order at 256 GiB belonged to
+  the old read path. D014 (the user's decision).
+- **Next steps:** Wait for the user's decisions: D014 (recommendation:
+  not now), and the proposed hardware (static pinning 25 min and known
+  order 35 min at 256 GiB on the same read path, about 4.2 TB, with the
+  watchdog). Nothing is committed or pushed.
+
+## 2026-12-02 — Complementary known order in simulation; a 256 GiB store in DRAM against CXL memory
+
+- **Date:** 2026-12-02, 00:00 to 00:50 (plan, runs, most documents); documents completed 10:10 to 10:20
+- **Objective:** The user's task sheet "E015": extend known order with
+  the next-use distance, an estimate of the storage servers' cache
+  residency at the next access, and the expected saving of storage I/O;
+  start with the simplest rule; use only what a running cache has;
+  compare it in simulation with static pinning, LRU, known order, and
+  the offline complement reference of 2026-12-01 over capacities, job
+  counts, servers' memory sizes, and epochs, with sensitivity to wrong
+  estimates and to the model; run the DRAM against CXL check at 256 GiB
+  without BeeGFS reads; recommend the smallest useful hardware
+  experiment. No change of the cache server's policy, no multi-terabyte
+  run.
+- **Changes:** New experiment directory
+  `2026-12-02-complementary-cache-management` (untracked): plan with the
+  hypotheses (written before any run; one addition written before its
+  run), summary, metadata, result tables, four figures, and scripts: the
+  rule (`complementary.py`, a subclass of the simulator's `KnownOrder`),
+  the simulation driver with the model of the servers' memory in the
+  loop (`sim.py`), the matrix (`matrix.py`), and the hardware scripts
+  (`run_hw.sh`, `run_hw2.sh`, pattern files, catalog, `analyze_hw.py`).
+  **No tracked code changed**: `simulator/` and `system/` are as they
+  were, and the cache server does not load the new class. Tracked
+  documents: index row; decisions D013 (decided in part) and D014 (new,
+  open); `docs/experiment_plan.md` (state after the experiment);
+  `docs/research_questions.md` (status table, evidence, revision log);
+  `docs/research_idea.md`, `docs/project_overview.md`, `README.md`,
+  `CLAUDE.md`, `hardware/c28.md`.
+- **Files affected:** as listed; raw results (150 MB) under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-12-02-complementary-cache-management/`.
+  `/dev/dax1.0`, bytes [0, 278,365,470,720), was mapped and written by
+  the cache server (the user's standing rule of 2026-11-24; no process
+  mapped a DAX device before any start or after the end). Pattern files
+  (742 MB) in `/dev/shm` of 20 client nodes, removed. Read only: the
+  request sequence and the model of 2026-12-01.
+- **Verification performed:** With a reach of 0 the rule takes known
+  order's decisions request by request (98,304 requests, two lookahead
+  modes, 0 differences). The driver reproduces the numbers of
+  2026-12-01 for the existing policies and the offline reference on the
+  main sequence (1.269, 1.330, 1.100 MB of disk reads per sample at 256
+  GiB). 486 simulation runs, none failed; three random orders at one
+  point agree within 0.2 points. Hardware: a smoke test before the
+  series; 4,000 requests per store compared byte for byte, 0 mismatches;
+  0 errors and 0 PUTs not taken in all tests; the DRAM store measured
+  before and after the CXL store; cleanup confirmed (nodes released,
+  pattern files removed, no DAX mapping). This user's BeeGFS read
+  counter rose by 8.9 GB over the experiment (software, lists, the
+  simulations' input files), none of it dataset. The 70 unit tests pass
+  (no tracked code changed). **Not verified:** anything of the
+  rule on real storage; the model behind such a rule; whether a client
+  can tell a read from memory from a read from disk by its time under
+  load.
+- **Results:** **Simulation** (model of the storage servers' memory of
+  2026-12-01): complementary known order with a learned reach leaves the
+  disks 4.0%, 7.3%, 12.5%, 14.9% less than the better existing policy
+  (static pinning) at 64, 128, 256, 512 GiB with 40 jobs on the full
+  dataset, 8% to 21% less than known order, 74% to 95% of the offline
+  reference's saving, with a third to a half of known order's
+  admissions and 2.8% more policy CPU. With 8, 20, 40 jobs it holds in
+  every epoch (3.4% to 18.2%), with the reach started 4 times off (95%
+  to 100% of the saving left), with 30% wrong observations (93%), and
+  under a one-list model, a servers' memory 25% off, and 20% unseen
+  reads (6.6% to 20.7% at 256 GiB). Dropping on a hit adds nothing: the
+  rule is an admission filter. **Negative or limiting:** with 2 jobs no
+  consistent gain and 3.2% and 3.4% worse than the better existing
+  policy in two configurations (the criterion written before the runs
+  was at most 1%); with a servers' memory of 0.84 of the dataset static
+  pinning is better; a configured reach costs 22% to 64% without
+  servers' memory; the saving is inside the model's validation tolerance
+  at 64 and 128 GiB; BeeGFS serves 46% more bytes than behind known
+  order, and throughput is not modelled; the offline reference is not a
+  bound (the online rule passes it when the model changes). One error
+  in the driver found from the results and corrected (unseen reads were
+  not applied to the no-cache and reference runs; four results
+  superseded). **Real hardware** (request generators, no training, no
+  BeeGFS data): a 256 GiB store in CXL memory equals one in DRAM for a
+  client: hits 12.35 GB/s both, client-side admission 12.34 GB/s both,
+  reads and writes at once 12.3 GB/s each way both, time of a request
+  within 1% from 1 to 320 requests in flight (0.280 against 0.278 ms for
+  one hit alone). Every level from 4 requests in flight up is at the
+  link's limit. The server's copy into the store is equal for one copy
+  at a time and 29% to 47% slower in CXL memory under 320 concurrent
+  admissions; server CPU while admitting is 12% to 23% higher. Deviation:
+  short single-threaded processes of this session ran on c28 during the
+  first hardware series; the whole node's CPU time is not used.
+- **Open questions:** Decision D014 (whether the rule goes into the
+  prototype). The rule's premise on real storage. Why the learned reach
+  is not the best reach with two jobs (it balances the two kinds of
+  wrong prediction). The disk rate per policy, as before.
+- **Next steps:** With the user's approval: the 64 GiB capacity test of
+  2026-12-01 (direct BeeGFS, static pinning, known order; about 5.3 TB)
+  with the clients logging the time of every BeeGFS read, which tests
+  the capacity prediction and, at no extra traffic, the rule's premise.
+  Without hardware, if the user decides so: a reach learned for the
+  disk reads it causes, and conditions for few jobs and a large servers'
+  memory, with criteria written before the runs.
+
+## 2026-12-01 — Progress-report slides for the advisor (no experiment)
+
+- **Date:** 2026-12-01, 22:45 to 23:38
+- **Objective:** On the user's request, a deck of eight to nine slides
+  from the user's notes of the project's state and the existing
+  experiments: mostly results, each with one or two sentences of
+  explanation, and one closing slide on future work. By the standing
+  presentation requirements (`docs/slides/REQUIREMENTS.md`).
+- **Changes:** `docs/slides/2026-12-01-progress-report/` (local,
+  untracked): a deck of nine slides, six Matplotlib figures,
+  `make_figures.py`, `build_deck.py`, `preview.py` (copy), `tables.md`,
+  `README.md`. No experiment document and no code was changed.
+- **Files affected:** that folder only.
+- **Verification performed:** Every plotted value is read from an
+  experiment's result file by `make_figures.py` and listed in `tables.md`;
+  the steady-state means and the per-sample byte sources recomputed from
+  the per-minute series equal the values of the experiment summaries. The
+  figure colours passed the palette validator. The deck was read back
+  with python-pptx (9 slides, speaker notes on each) and every slide was
+  looked at in the approximate preview; no text overflows its box.
+  **Not verified:** the deck was not opened in PowerPoint.
+- **Results:** none new. The user's notes ended before E013 had results;
+  the deck uses the results of E013 and E014 of the same day, and says
+  that E001 was planned and not run.
+- **Open questions:** none from this work.
+- **Next steps:** as in the entry below (decision D013; hardware set).
+
+## 2026-12-01 — Capacity scaling and reuse-aware caching analysis (no hardware)
+
+- **Date:** 2026-12-01, 21:54 to 22:40
+- **Objective:** The user's task sheet "E014": with existing traces,
+  measurements, and simulations only, evaluate static pinning and known
+  order at 64 to 512 GiB; calibrate and validate a model of the storage
+  servers' memory; quantify the overlap of the two memories and the bound
+  of complementary caching without a new policy; analyse reuse across
+  epochs and the value of one-epoch, two-epoch, and full-order
+  information; analyse CXL capacity under a DRAM budget; name the
+  smallest useful hardware experiments.
+- **Changes:** New experiment directory
+  `2026-12-01-capacity-scaling-reuse-analysis` (untracked): plan (written
+  before any model ran), summary, metadata, result tables, three figures,
+  and scripts (`build_streams.py`, `measured.py`, `pcmodel.py`,
+  `replay_pc.py`, `capsim.py`, `capacity.py`, `complement.py`,
+  `crossepoch.py`, `results.py`, `make_figures.py`). **No tracked code
+  changed**: `simulator/` and `system/` are as they were. Tracked
+  documents: index row; decision D013 (open); `docs/experiment_plan.md`
+  (state after the analysis, hardware set); `docs/research_questions.md`
+  (status table, evidence, revision log); `docs/research_idea.md`,
+  `docs/project_overview.md`, `README.md`, `CLAUDE.md`, `hardware/c39.md`.
+- **Files affected:** as listed; intermediate files (180 MB) under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-12-01-capacity-scaling-reuse-analysis/`.
+  Read only: the raw results of `2026-11-24-large-scale-cache-evaluation`
+  and `2026-11-25-steady-state-cache-evaluation`, and four real traces.
+- **Verification performed:** The rebuilt BeeGFS reads sum to 15.37 TB
+  and 6.50 TB (15.4 and 6.46 TB by the counters of those days) and match
+  the storage servers' bytes per minute. The frozen model of the servers'
+  memory against 11 measured windows (3 calibration, 8 validation): all
+  within the five-point threshold. The simulated known order at 256 GiB
+  takes the decisions of the real run on 2,067,332 requests. Known
+  order's share of hits equals the capacity formula and the offline rule
+  within 0.6 points at four capacities. A scale check of the cross-epoch
+  results (16,384 against 65,536 files). The 70 unit tests still pass.
+  **Not verified:** any capacity other than 256 GiB on hardware; the
+  assumption behind the "bias removed" ranges; the offline complement
+  reference outside the model.
+- **Results:** Simulation and analysis; existing hardware measurements
+  where marked. Model: two lists as in the Linux page cache, capacity as
+  measured (0.418 of the dataset), no fitted parameter; one list (LRU)
+  gives 7.5% behind known order where 14.6% to 20.2% was measured, the
+  two-list model 10.7%. Capacity: static pinning leaves the disks 1.60,
+  1.49, 1.27, 0.82 MB per sample at 64, 128, 256, 512 GiB (direct 1.71);
+  known order serves 26%, 36%, 50%, 67% of the requests and stays within
+  about 8% of static pinning in disk reads; at 512 GiB the 40 jobs would
+  not stall. Overlap: 0% static pinning, 57% to 95% known order.
+  Complement: offline reference 8%, 13%, 20% below the better existing
+  policy at 128, 256, 512 GiB; both memories as one 60% to 70% below.
+  Lookahead: one job gains nothing; J jobs about 8 / J points from a
+  second epoch; nothing from more. **Negative or limiting:** the model
+  is low behind known order in every run (2.4 to 9.5 points) and does not
+  explain one of three servers; it cannot rank static pinning against
+  known order; hypothesis C1 is not decided; throughput depends on a disk
+  rate that is not modelled; one choice (other users' reads left out) was
+  made on the calibration set against the plan.
+- **Open questions:** Decision D013 (whether a complementary rule is to
+  be designed). The disk rate per policy. The storage servers' kernel
+  rules (version and workingset counters not recorded).
+- **Next steps:** With the user's approval: the minimal hardware set
+  (direct BeeGFS, static pinning and known order at 64 GiB; about 5.3 TB)
+  or the recommended one (with the 256 GiB pair in the same night; about
+  14.8 TB). Without hardware, if the user decides so: the design of a
+  complementary rule in the simulator, against the offline reference.
+
+## 2026-12-01 — Client-side admission, and the roadmap refocused
+
+- **Date:** 2026-12-01, 20:43 to 21:25
+- **Objective:** The user's task sheet "Complete E013 and Refocus the
+  Research Roadmap": implement client-side admission (admitted misses
+  read by the training node), validate correctness, concurrency, and
+  admission overhead within 0.2 TB, launch no multi-terabyte experiment,
+  decide whether a further large comparison is needed; review E001 to
+  E013 and set the roadmap (capacity scaling, cross-epoch reuse, cache
+  management next to the storage servers' memory, end-to-end
+  evaluation); recommend the next experiment. Direction, idea, and the
+  three research questions unchanged.
+- **Changes:** Code (tracked, not committed): `system/cc_common.h` (flag
+  `CC_GET_SELF_ADMIT`, kind 8, message `cc_put`, the answer's unused
+  field now carries the slot), `cc_client.c` (`ccc_get3`: read the file,
+  then send it), `cc_server.c` (`put_handler`, `ccs_store`, the pull into
+  a DRAM buffer, `ccs_redirect` with a slot, three counters),
+  `cc_manager.py` (`put`, timeout for a client that never sends),
+  `cc_server.py` (`--put-timeout`), `cc_client.py` (`--admit`),
+  `cc_verify.py`; `benchmarks/train_io/cosmoflow_io.py` (`--cache-admit`,
+  request-log column `client_put_ms`); `tests/test_cc_manager.py` (eight
+  tests). The simulator's policy classes are untouched; the centralized
+  path is the default. Libraries in
+  `$CXL_TRAINING_DATA_ROOT/tmp/build/cxlcache-e013b` (the afternoon's
+  build is kept). Experiment directory of
+  `2026-12-01-direct-bypass-data-path` (untracked): plan section 12,
+  summary section 14, metadata, scripts and tables of the second part; a
+  clarifying note in the summary of
+  `2026-11-25-steady-state-cache-evaluation` (two ways of computing the
+  servers' memory share). Tracked documents: decisions D011 and D012;
+  `docs/experiment_plan.md` (new section "Refocused roadmap
+  (2026-12-01)", the rule for proposing experiments);
+  `docs/research_questions.md` (status of the three questions, evidence,
+  revision log); index row; `docs/research_idea.md`,
+  `docs/project_overview.md`, `README.md`, `CLAUDE.md`,
+  `system/README.md`, harness and tests READMEs, `hardware/c39.md`.
+- **Files affected:** as listed; raw results under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-12-01-direct-bypass-data-path/`
+  (`ca/`, `path/Y*`, `path/D320-*`, `runs/CA4`, `diag/`, `servers/`).
+- **Verification performed:** 70 unit tests pass (decisions with the new
+  flag equal those without and the simulator's for five policies; the
+  PUT's acceptance, refusal, failure, and timeout; eviction while a
+  client reads). On hardware (20 client nodes for 10 minutes, store in
+  CXL memory): 6,120 requests with every byte checked, 0 mismatches,
+  hits on objects sent by clients included; one trace replayed with every
+  miss read by the client, decision rows identical to the afternoon's two
+  logs; the CRC of every batch of the input pipeline equal to direct
+  BeeGFS with one and eight read streams; 40 emulated jobs on shared
+  files, 6,524 admissions by the jobs, every PUT taken, no file read by
+  the server, 0 differing decisions; every server log of the part (ten
+  servers, 56,514 accesses) equal to the simulator. **Not verified:** a
+  steady state on the new path (not run); a client killed between the
+  answer and its PUT on hardware (unit tests only); anything with a GPU.
+- **Results:** Real hardware, request generators and training-demand
+  emulation, one run each. Cost of a client-side admission at the
+  workload's rate (217/s from 40 jobs): PUT 0.34 ms in the median, the
+  request 0.4 ms longer than a bypassed one. Unpaced on warm files it is
+  bounded by c28's link (12.2 GB/s; server-side admission 8.6 to 11
+  GB/s) and costs c28 a quarter to a seventh of the CPU. Cold files, 320
+  requests in flight, 69% stored and 31% not, every miss read by the
+  client: 0.78 GB/s against 0.80 direct; a stored miss waits as long as a
+  direct read (mean 1.18 s both; 7.5 times as long in the afternoon);
+  storage servers loaded as by direct reads. **So the read path is the
+  same for direct BeeGFS and every cache policy.** **Not met:** the
+  latency line of hypothesis Q2 (7 to 8 ms above a direct read at 40
+  unpaced requests in flight, expected at most 5: the test fills c28's
+  link). **Not explained:** the client nodes used 0.26 of 16 cores
+  outside the generators during the cold mix; two one-node diagnostics
+  give 0.7 to 1.0 ms of CPU per stored file. BeeGFS reads: 190.9 GB
+  (limit 0.2 TB). **Analytical** (roadmap): known order's share of hits
+  at 64, 128, 256, 512 GiB is 26%, 37%, 50%, 67% (static pinning 4%, 8%,
+  15%, 31%); hypotheses C1 to C3 on what that is worth next to the
+  storage servers' memory.
+- **Decisions:** D011 (client-side admission; policy comparisons use
+  both client options). D012: no separate rerun of the steady-state
+  comparison (the 13.7 TB proposal is withdrawn); priorities; known order
+  stays the baseline and no new policy before simulation shows its gain;
+  four statements before any experiment is proposed.
+- **Open questions:** C1 to C3. Why the static runs of 2026-11-26/27 drew
+  less from the disks (not pursued). The unexplained client CPU time.
+  Whether 512 GiB is worth a store over two DAX ranges.
+- **Next steps:** Recommended next experiment, not started: the
+  simulation of the roadmap's priority 2 (a model of the storage
+  servers' memory fitted to the logs of 2026-11-25 to 2026-11-27;
+  predictions for four capacities and both policies; the bound of a
+  complementary choice of files; next-use distances across epoch
+  boundaries). No hardware, no BeeGFS reads. After it, with the user's
+  approval: the capacity points on hardware (about 10.6 TB for 256 GiB
+  with two direct runs, about 5 TB for a second capacity).
+
+## 2026-12-01 — Direct bypass: implementation and preliminary validation
+
+- **Date:** 2026-12-01, 16:50 to 17:50
+- **Objective:** The user's task sheet "E013": take the storage access
+  path out of the comparison of static pinning and known order.
+  Implement direct bypass, validate it at small scale, measure the paths,
+  and prepare the main comparison; ask for approval before any
+  multi-terabyte run.
+- **Changes:** Code (tracked, not committed): `system/cc_common.h` (a
+  flag in the GET message, kind 7), `cc_client.c` (`ccc_get2`: the client
+  reads a bypassed object itself), `cc_server.c` (`ccs_redirect`, two
+  counters), `cc_manager.py` (`_bypass`), `cc_server.py`, `cc_client.py`
+  (`--bypass`), `cc_verify.py`; `benchmarks/train_io/cosmoflow_io.py`
+  (`--cache-bypass`, `--batch-digest`); `tests/test_cc_manager.py` (four
+  tests). The simulator's policy classes are untouched; the centralized
+  path is the default. Libraries built into
+  `$CXL_TRAINING_DATA_ROOT/tmp/build/cxlcache-e013`. New experiment
+  directory `2026-12-01-direct-bypass-data-path` (untracked): plan,
+  summary, metadata, generators and run scripts, result tables. Tracked
+  documents: index row, decision D010, research questions (RQ3, revision
+  log), experiment plan, `system/README.md`, harness and tests READMEs,
+  `hardware/c39.md`, `README.md`, `CLAUDE.md`.
+- **Files affected:** as listed; raw results under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-12-01-direct-bypass-data-path/`.
+- **Verification performed:** 62 unit tests pass (decisions with the flag
+  equal those without and the simulator's, five policies). On hardware:
+  18,432 requests from 20 nodes with every byte checked (0 mismatches),
+  store in CXL memory; replays of one trace on both paths, each equal to
+  the simulator on its log; the CRC of every batch of the input pipeline
+  equal for direct BeeGFS, the centralized path, and direct bypass; 4 and
+  40 emulated jobs with direct bypass, 0 differing decisions, 0 errors.
+  **Not verified:** the steady state on the new path (not run); anything
+  with a GPU; client-side admission (not implemented).
+- **Results:** Real hardware, request generators and training-demand
+  emulation, short tests on cold files, one each. Cold files, 320
+  requests in flight: direct BeeGFS 0.76 and 0.78 GB/s, client-side
+  bypass 0.78, centralized 0.74 (the slowest storage server held at 12 of
+  24 worker threads; the other users get the difference), admission 0.73,
+  a mix of 69% through the server and 31% direct 0.80. 40 emulated jobs:
+  static pinning with direct bypass 311 samples/s, direct BeeGFS 305.
+  **Negative:** the centralized path's loss (4% to 5%) is smaller than
+  hypothesized (5% to 15%) and far smaller than the difference in disk
+  rate of 2026-11-26/27; requests through the server in the mix wait 7.5
+  times as long as direct ones. BeeGFS reads: 0.99 TB (own limit 1.0).
+  Own errors: a result file shared by 20 nodes lost records (warm tests
+  repeated); a wrong trace format in a first replay.
+- **Open questions:** Whether known order keeps its lead on the new
+  path; how much of the earlier difference in disk rate came from the
+  state of the storage; whether stored misses should be read by the
+  job's node (recommended, the user decides).
+- **Next steps:** The user's decision on (a) client-side admission and
+  (b) the budget of the main comparison (13.7 TB expected, at most 18.5;
+  10.6 without the centralized static run).
+
+## 2026-11-26 — Steady-state experiment: hardware runs, series A and B
+
+- **Date:** 2026-11-26, 21:24 to 2026-11-27, 02:25
+- **Objective:** The hardware runs of
+  `2026-11-25-steady-state-cache-evaluation` (task sheet "E012"), after the
+  user approved their budget on 2026-11-26 and said to run series A and B
+  back to back: does known order stay ahead of static pinning in steady
+  state, and does it matter whether the jobs start together?
+- **Changes:** Rehearsal of the start offsets (4 jobs), series A (direct
+  BeeGFS 35 min, static pinning 45, known order 60, direct 15; common
+  start), series B (static pinning and known order, 50 min each, one job
+  every 30 s); 40 emulated jobs (real input pipeline, paced consumer, no
+  GPU) on 20 nodes, full dataset, 256 GiB cache in `/dev/dax1.0` bytes
+  `[0, 278,365,470,720)`. New scripts in the experiment directory:
+  `run_ab.sh` (A, then B only if A ends with exit code 0),
+  `analyze_steady.py`, `make_tables.sh`, `make_figures.py`,
+  `per_server.py`, `admission_use.py`, `capacity_check.py`;
+  `run_sims_small.sh` got two more
+  simulations. Summary, plan log, metadata, tables, five figures. Tracked:
+  index row, research questions (RQ2, RQ3, revision log), experiment plan
+  (roadmap), research idea, project overview, `README.md`, `CLAUDE.md`,
+  `hardware/c39.md`. No tracked code changed. Nothing committed.
+- **Files affected:** the experiment's directory (local, untracked); raw
+  results under
+  `$CXL_TRAINING_DATA_ROOT/results/2026-11-25-steady-state-cache-evaluation/`;
+  the tracked documents named above; this log.
+- **Verification performed:** All six runs: 40 of 40 jobs reported, no
+  error line, no request out of the announced order, no data-plane error.
+  Each cache server's access log replayed through the simulator: no
+  differing decision (1,264,497, 2,067,332, 1,236,268, and 1,464,083
+  requests). Both series ended with exit code 0; reads 9.86 TB (A, at
+  most 14.0 approved) and 5.50 TB (B, at most 6.9). No process mapped a
+  DAX device before any server start or after the series; nodes and
+  monitors were released by the scripts. Every number in the summary was
+  read from the generated tables or computed from the per-minute series.
+  The analytical formula for known order's hits and period was checked
+  with two simulations whose predictions were written into the plan
+  before they ran. **Not verified:** disk reads on c11, c12, c16, c17
+  (monitors ran on c13, c14, c15 only; totals are scaled); CPU and memory
+  of c11 and c12, which carried another user's compute jobs; anything with
+  a GPU.
+- **Results:** Real hardware, training-demand emulation; one run per
+  configuration and series. Static pinning steady at 493 (A) and 497 (B)
+  of 672 samples/s; known order 603 and 608, steady only in the means over
+  its oscillation period; direct BeeGFS 398 at the start and 435 at the
+  end of series A (margin 9.2%). **Known order +22% in both series;
+  staggered arrivals change neither level by more than 1%.** Per sample
+  known order needs 40% fewer BeeGFS reads and 5% fewer disk reads than
+  static pinning: 93% of what it serves from CXL beyond static pinning
+  had come from the storage servers' memory (share 19% against 48%). The
+  22% is 5.6% from disk reads per sample and 15.8% from a higher disk rate
+  in the known-order runs (0.76 against 0.65 GB/s, the same in B, not
+  drift). Negative results: the model predicted static pinning 7% ahead
+  (wrong winner; right about the cache, wrong about the storage); H2 and
+  H3 of the plan (levels) not met; known order's peak and fall also occur
+  with staggered arrivals. Analytical, confirmed in simulation: hits and
+  oscillation period follow from the capacity. The storage delivered less
+  than on 2026-11-25 and c12, not c14, was the slowest server.
+- **Open questions:** How much of the 22% belongs to the policy (between
+  6% and 22%): the static runs were held at storage servers that carried
+  another user's compute jobs, through the prototype's read path (all
+  misses through one BeeGFS client, 12 connections per storage server);
+  that those jobs slowed the servers is a hypothesis. Why the disk rate
+  falls as the servers' memory share rises. GPU training at this scale. A
+  DRAM cache of the same size.
+- **Next steps:** For the user to decide: (1) the comparison again with
+  the bypassed requests read by the job's own node (a change of the read
+  path, about 8 TB, needs approval); (2) correct the storage side of the
+  scheduling model before using it for any question about replacement.
+
+## 2026-11-25 — Progress-report slides for the advisor (no experiment)
+
+- **Date:** 2026-11-25 (19:22 to 19:39)
+- **Objective:** On the user's request, a deck of six to seven slides that
+  summarizes the recent experiments and the completed work, by the user's
+  standing requirements for presentations (given in the same message).
+- **Changes:** A deck of seven slides, its five Matplotlib figures, the
+  scripts that make both, and a table of every plotted value with its
+  source. The requirements were copied unchanged to
+  `docs/slides/REQUIREMENTS.md`. No experiment document was changed and
+  nothing ran on other nodes or on storage.
+- **Files affected:** `docs/slides/2026-11-25-progress-report/` (deck,
+  `make_figures.py`, `build_deck.py`, `preview.py`, `tables.md`, `figures/`,
+  `preview/`, `README.md`) and `docs/slides/REQUIREMENTS.md`, all local and
+  not tracked; this log.
+- **Verification performed:** Every number on the slides was read again
+  from the experiments' summaries or result files (`series-m.csv`,
+  `windows-m.csv`, the simulated series); the window values on the slides
+  equal the summaries. The file passes a structural validation of the
+  package and its XML. Text fit was checked with a renderer written for
+  this deck (PIL, a font of Arial's metrics): no text box needs more height
+  than it has. **Not verified:** the deck was not opened in PowerPoint or
+  LibreOffice (neither is on c28), so line breaks may differ slightly.
+- **Results:** No new result. The slides label each result as real GPU
+  training, hardware measurement with emulated demand, or simulation, and
+  state the negatives (prefetching adds nothing at the storage limit; half
+  of known order's hits replace the storage servers' memory; no cache run
+  steady; the model expects static pinning ahead in steady state).
+- **Open questions:** Unchanged: the hardware runs of
+  `2026-11-25-steady-state-cache-evaluation` wait for the user's approval.
+- **Next steps:** The user's review of the deck; then the approval decision.
+
+## 2026-11-25 — Steady-state experiment: criteria, simulations, and plan (no hardware run)
+
+- **Date:** 2026-11-25 (17:02 to 17:18)
+- **Objective:** The user's task sheet "E012": find out whether known
+  order stays ahead of static pinning in steady state and with staggered
+  job arrivals. This session: review the main comparison, design
+  steady-state criteria, run the simulations, prepare the hardware plan,
+  and ask for approval of its budget.
+- **Changes:** New experiment directory
+  `2026-11-25-steady-state-cache-evaluation` (untracked): `plan.md`,
+  `summary.md`, `sim.md`, `steady.py` (criteria), `sched_sim2.py` (the
+  scheduling model of `2026-11-24-two-epoch-lookahead-prefetch` with time
+  series, start offsets, a start state of the storage servers' memory),
+  `run_sims.sh`, `run_sims_small.sh`, `sim_tables.py`; scripts for the
+  hardware series copied from `2026-11-24-large-scale-cache-evaluation`
+  and changed (`start_series.sh`, `run_series.sh`, `launch_emu.sh` with
+  start offsets, `monitors.sh` on idle servers only, `quick_last.py`).
+  Tracked: index row, research questions, experiment plan, `CLAUDE.md`.
+  No tracked code changed.
+- **Verification performed:**
+  - The criteria on the measured series of the main comparison: only the
+    repeated direct run is steady (drift at most 2.8%, swing at most
+    2.7%); the other four are not, as their per-minute series show.
+  - The model against the first 20 minutes measured on 2026-11-25: direct
+    462 against 461 samples/s; second ten minutes static pinning 528
+    against 486, known order 526 against 597.
+  - `quick_last.py` reproduces the window values of two runs of the main
+    comparison. The series starter was run with `DRY=1` only.
+  - Not verified: the start offsets on hardware (a rehearsal of 0.04 TB is
+    part of what is to be approved); anything in the model's steady state.
+- **Results** (**simulation**, not measurements): steady state direct
+  462, static pinning 584, known order 545 samples/s of 672 (known order
+  7% below static); the two cross where the storage servers keep about
+  500 GiB, and known order is +27%, +47%, +68% ahead at 300, 150, 0 GiB; known order's hits oscillate between about
+  46% and 54% with a period of 0.69 N requests, independent of the
+  re-keying interval, seeds, job count, storage limit, and arrivals;
+  staggered arrivals do not change the steady means.
+- **Open questions:** whether the hardware agrees (the model misjudged
+  the second ten minutes of the main comparison); what causes the
+  oscillation.
+- **Next steps:** With the user's approval: series A (common start,
+  10.6 TB expected, 2 h 50 min), then series B (one job every 30 s, 5.6
+  TB, 1 h 50 min). Nothing is queued or running. Nothing was committed.
+
+## 2026-11-25 — Large-scale evaluation: main comparison of five configurations with 40 emulated jobs
+
+- **Date:** 2026-11-25 (monitors from 06:44; series 14:46 to 16:39; analysis and documents until 16:57)
+- **Objective:** Run the comparison the user approved on 2026-11-24 for
+  `2026-11-24-large-scale-cache-evaluation`: direct BeeGFS, static
+  pinning, known order, known order with two-epoch lookahead and
+  prefetching, direct BeeGFS again; 40 emulated jobs, full dataset, 256
+  GiB cache in CXL memory, 20 minutes each; with disk counters on the
+  storage servers. Answer the task's five questions and compare with the
+  predictions of the earlier experiments.
+- **Changes:**
+  - No tracked code changed. Documents: experiment index, research
+    questions (RQ2, RQ3, revision log), research idea (R3, R5, R11 to
+    R13, sections 7 and 9), project overview, experiment plan, README,
+    `docs/storage.md`, `hardware/c39.md`, `system/README.md`, `CLAUDE.md`.
+  - Experiment directory (untracked): summary section 14, plan section
+    11.8 (entries of 2026-11-25), `tables-m.md`, `windows-m.csv`,
+    `series-m.csv`, `make_figures_main.py`, figures 3 to 5, `metadata.json`;
+    `env.sh` (client node list).
+- **What happened:**
+  - The monitor jobs queued the evening before started as the storage
+    servers became free (c15 06:44, c13 07:08, c12 10:11, c16 13:43, c14
+    14:01). c11 and c17 were taken by other users' jobs at about 05:40,
+    so five of seven servers were monitored.
+  - The series did not start at 14:01: four of the 22 listed client nodes
+    had been taken by other jobs between 13:54 and 14:01, and the starter
+    needs 20. Seen at 14:43. Four nodes of classes already in the set
+    were probed, checked with the cache client (128 verified objects
+    each), and put in their place; recorded in the plan before the start.
+    The series started at 14:46 and ran without intervention.
+  - All five runs: 40 of 40 jobs, no error. Monitors and nodes released
+    at 16:39.
+- **Verification performed:**
+  - `m-static` (542,432 requests) and `m-known` (625,098): every decision
+    equals the simulator's (hits, admissions, evictions; 0 differing).
+    With prefetching: accounting closes (280,839 issued).
+  - The periodic re-keying ran eight times in running servers: 0.08 to
+    0.17 s per pass.
+  - The five monitored servers sent 5/7 of the bytes in every window, so
+    scaling their disk reads by 7/5 is consistent with an even spread; c11
+    and c17 themselves were not seen.
+  - Not verified: anything in steady state for the cache runs; run-to-run
+    variation (one run per configuration); the two unmonitored servers.
+    The unit tests were not rerun (no code change since commit `be0c917`,
+    on which the runs were made).
+- **Results** (real hardware, **emulated training demand: real input
+  pipeline, paced consumer, no GPU**; seconds 600 to 1,200 of each run):
+  - Direct BeeGFS, repeated run, flat for 20 minutes: 461 of 672
+    samples/s, 31% waiting. Disks 0.79 GB/s; the storage servers' memory
+    (593 GiB) adds 41% of the bytes.
+  - Static pinning 486 samples/s (28% waiting); known order 597 (11%);
+    with prefetching 596 (11%). Known order +23% against static pinning,
+    +30% against direct. Whole 20 minutes from an empty cache: known order
+    +12%, static pinning −3% against direct.
+  - Known order: requests to BeeGFS per sample −49%, disk reads per
+    sample −26%. Of 0.85 GB/s served from CXL memory, 0.39 GB/s replaced
+    what the storage servers' memory gave before.
+  - Prefetching: same bytes from BeeGFS, same throughput, slower start;
+    hits 90% against 49%.
+  - Miss path through one BeeGFS client: storage queues empty (1 to 2
+    against 129 to 141 requests), disk reads 0% to 11% lower. Manager
+    under 13% of a core; long passes only in the first 34 s.
+  - **Negative or limiting:** no cache run reached a steady state (static
+    pinning still rising; known order at the full rate in minutes 15 to
+    17, then −15%, as simulated beforehand); the first direct run, on cold
+    storage, was 12% below its repeat; the model of 2026-11-18 with the
+    measured disk supply gives static pinning 85% and known order 84% of
+    the full rate, so the long-run expectation of no difference is not
+    contradicted (**analytical**).
+  - BeeGFS reads: 6.46 TB (approved estimate 6 to 7, maximum 9.8);
+    experiment total 7.67 TB. Five storage servers were held by the
+    monitors for 2.6 to 9.9 hours, 1.9 of them needed.
+- **Open questions:**
+  - Known order against static pinning in steady state.
+  - How much of this depends on storage servers that keep 39% of the
+    dataset in memory.
+  - Jobs that do not start together; GPU training; a DRAM cache of the
+    same size; prefetching without known-order replacement.
+- **Next steps:** For the user to decide: a longer run of static pinning
+  and known order (40 to 45 minutes each, about 5 TB together), with the
+  storage warmed first and steadiness judged per minute. Nothing is
+  queued or running. Nothing was committed.
+
 ## 2026-11-24 — Large-scale evaluation, second part: fixes and checks; main comparison approved and queued (not run yet)
 
 - **Date:** 2026-11-24 (20:42 to 21:47)

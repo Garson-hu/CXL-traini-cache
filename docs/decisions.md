@@ -462,3 +462,458 @@ decision is reversed, add a new entry and mark the old one as superseded.
   bandwidth deficit. The decision stands; what prefetching is for (jobs
   that cannot raise their own read parallelism) has to be stated when it
   is evaluated further.
+
+## D010: Bypassed requests are read by the job's node (direct bypass); the centralized path stays
+
+- **Decision ID:** D010
+- **Date:** 2026-12-01
+- **Status:** Accepted for bypassed requests (instruction of the user,
+  task of `2026-12-01-direct-bypass-data-path`). For admitted misses see
+  D011 (same day).
+- **Problem:** In the minimal cache (D007) every miss is read by the
+  server machine, one BeeGFS client with at most 12 connections to a
+  storage server. In `2026-11-25-steady-state-cache-evaluation` known
+  order was 22% above static pinning in steady state, and most of that
+  was a higher disk rate in the known-order runs, not fewer disk reads
+  per sample. Static pinning sends 85% of its requests through that path,
+  known order 51%, so the path is part of the comparison.
+- **Alternatives:**
+  1. Keep the centralized path and only measure it.
+  2. Direct bypass: a request that the cache neither serves nor stores is
+     read by the job's node; hits and stored misses stay at the server.
+  3. Also read stored misses on the job's node and push them to the
+     server.
+  4. More connections from the server machine (a mount setting of a
+     shared machine; not ours to change).
+- **Decision:** Alternative 2, as an option of the client; the
+  centralized path stays the default and stays available for comparison.
+  No decision of the manager or of a policy changes. Alternative 3 is to
+  be evaluated before it is implemented.
+- **Rationale:** it removes the server machine from the reads of a
+  policy that stores nothing more, which is where the paths of the two
+  policies differed most, at the cost of one small message per request.
+- **Supporting evidence** (`2026-12-01-direct-bypass-data-path`,
+  [experiments/INDEX.md](experiments/INDEX.md)): decisions equal with and
+  without it (unit tests) and equal the simulator's on every run's log;
+  every byte verified on every path; the input pipeline's batches
+  unchanged. Cold files, 320 requests in flight: client-side bypass 0.78
+  GB/s against 0.76 and 0.78 direct and 0.74 centralized; 40 emulated
+  jobs with static pinning and direct bypass get what direct BeeGFS gets.
+- **Consequences / open:** With direct bypass alone known order's stored
+  misses (69% of its misses) still go through the server machine and
+  static pinning's go nowhere near it; in a mix of that kind the requests
+  through the server waited 7.5 times as long as the others, though the
+  throughput was not lower. Alternative 3 is recommended before the
+  steady-state comparison on the new path; its cost is expected to be
+  small (objects pushed through a DRAM buffer into CXL memory ran at 12
+  GB/s on 2026-11-15); the user decides. The comparison itself needs the
+  user's approval of its budget.
+
+## D011: Admitted misses are read by the job's node too (client-side admission)
+
+- **Decision ID:** D011
+- **Date:** 2026-12-01
+- **Status:** Accepted (instruction of the user: "implement client-side
+  admission so that both bypass and admission misses read BeeGFS directly
+  from training nodes"). Implemented and validated the same day.
+- **Problem:** With direct bypass alone (D010) known order still sends
+  the 69% of its misses that it stores through the server machine, and
+  static pinning sends none once it is full; in a mix of that kind the
+  stored misses waited 7.5 times as long as the others. The two policies
+  did not share one read path.
+- **Alternatives:**
+  1. Leave stored misses at the server (D010 as it was).
+  2. The client reads a stored miss and sends the bytes to the server,
+     which copies them into CXL memory (alternative 3 of D010).
+  3. The client writes into CXL memory directly (the NIC writing into
+     the store): measured on 2026-11-15 to be slow (4.2 GB/s) and to
+     starve reads; not considered.
+- **Decision:** Alternative 2, as a second option of the client,
+  independent of direct bypass; the centralized path stays the default.
+  No decision of the manager or of a policy changes. The manager accepts
+  a client's bytes only while it waits for that object in that slot, and
+  gives an admission up if its client does not send within a timeout.
+  **Evaluations that compare cache policies with each other or with
+  direct BeeGFS use both options**, so that every miss is read by the
+  job's node.
+- **Rationale:** it makes the read path of every cache policy the path
+  of direct BeeGFS by construction, at the cost of one transfer of each
+  stored file from the client to the server.
+- **Supporting evidence** (`2026-12-01-direct-bypass-data-path`, second
+  part, [experiments/INDEX.md](experiments/INDEX.md)): decisions equal
+  with and without it (unit tests, all policies) and equal the
+  simulator's on every run's log; every byte verified, hits on objects
+  sent by clients included; the input pipeline's batches unchanged; 40
+  emulated jobs on shared files, 6,524 admissions by the jobs, every one
+  completed. Cost at the workload's rate: 0.34 ms per stored file
+  (median). In a cold mix with 320 requests in flight a stored miss waits
+  as long as a direct read, the throughput is that of direct reads
+  (within 3%), and the storage servers are loaded as by direct reads.
+- **Consequences / open:** every stored byte crosses the server
+  machine's link once, so unpaced admission is limited to that link (12.2
+  GB/s; the workload needs 0.6 to 0.7). Prefetched files are still read
+  by the server. A client killed between the answer and its PUT is
+  covered by unit tests only. No steady state has been run on this path.
+
+## D012: No separate rerun of the steady-state comparison; the roadmap is refocused, and experiments are justified before they are proposed
+
+- **Decision ID:** D012
+- **Date:** 2026-12-01
+- **Status:** Accepted (instruction of the user, task sheet "Complete
+  E013 and Refocus the Research Roadmap"). Direction, research idea, and
+  the three research questions are unchanged.
+- **Problem:** After thirteen experiments most of the hardware budget of
+  the last three went into one number (known order against static
+  pinning at 256 GiB with 40 emulated jobs) and into the read path of the
+  prototype. The questions the project is about (what CXL capacity buys,
+  cross-epoch reuse, how the cache should be managed next to the storage
+  servers' memory, end-to-end training) have little evidence.
+- **Decision:**
+  1. The steady-state comparison on the new read path that was proposed
+     on 2026-12-01 (13.7 TB) is **not run as a separate experiment**. The
+     path of D011 is used from the start in later large runs; the 256 GiB
+     point is measured once, inside the capacity experiment.
+  2. Priorities, in the order of the roadmap in
+     [experiment_plan.md](experiment_plan.md): CXL capacity scaling;
+     reuse-aware cache management next to the storage servers' memory
+     (overlap, and the potential of complementary caching, by
+     simulation); cross-epoch reuse; end-to-end evaluation (GPU training,
+     DRAM baselines, capacity expansion, other workloads).
+  3. **Known order stays the policy baseline. No new policy is designed
+     or implemented before simulation has shown what it could gain.**
+  4. The project does not optimize BeeGFS or its client; the read path
+     was changed to make comparisons fair, and that work is finished.
+  5. **Before an experiment is proposed, four things are written down**:
+     which research question it addresses; which unresolved hypothesis it
+     tests; what it adds to what earlier experiments already show; and
+     whether a smaller experiment or a simulation can answer the same
+     question. Expensive experiments that only refine an existing number
+     are not proposed.
+- **Rationale:** the user's instruction; and the validation of D011,
+  which shows that the read path can be made equal by construction, so
+  that the open quantity of the steady-state experiment (how much of the
+  22% belongs to the policy) no longer blocks other work.
+- **Consequences / open:** why the static runs of 2026-11-26/27 drew 14%
+  to 16% less from the disks than the known-order runs stays unexplained
+  (the centralized path accounts for 4% to 5% in short tests). It is
+  recorded as a limit of that experiment, not pursued by itself.
+
+## D013: What follows from the capacity and overlap analysis (decided in part on 2026-12-02)
+
+- **Decision ID:** D013
+- **Date:** 2026-12-01; decided in part on 2026-12-02
+- **Status:** **Decided in part.** On 2026-12-02 the user asked (task
+  sheet "E015") for the design of a complementary rule and its
+  evaluation in simulation, with known order kept as the baseline and
+  the cache server's policy unchanged, and for the DRAM against CXL
+  check: the first half of alternative 3 below. Done in
+  `2026-12-02-complementary-cache-management`; what follows from it is
+  D014. The hardware set of alternative 2 is **not approved** and has
+  not been run. The text below is as written on 2026-12-01.
+- **Problem:** D012 made a new policy depend on what simulation shows it
+  could gain, and hardware runs on what simulation cannot decide.
+  `2026-12-01-capacity-scaling-reuse-analysis` has produced both.
+- **What the analysis says** ([experiments/INDEX.md](experiments/INDEX.md)):
+  1. The threshold for a complementary policy is passed: an offline
+     reference leaves the disks 13% (256 GiB) and 20% (512 GiB) less than
+     the better existing policy; at 128 GiB the gain (8%) is inside the
+     model's error and at 64 GiB there is none.
+  2. Known order is at the offline optimum of hits already; a better
+     estimate of the next use gains nothing. The gain would come from
+     another objective (keep what the storage servers' memory will not
+     hold), not from more lookahead: for many jobs one-epoch lookahead
+     shows 99% of the next uses that matter.
+  3. The model cannot rank static pinning against known order (within
+     about 8% of each other at every capacity).
+- **Alternatives for the user:**
+  1. Ask for a design of a complementary management rule (what it would
+     use online: announced order, and an estimate of how long the storage
+     servers keep a file), to be reviewed before anything is built; first
+     in the simulator, against known order and static pinning, with the
+     offline reference as its bound.
+  2. First the minimal hardware set (static pinning and known order at 64
+     GiB, one direct run; about 5.3 TB), which tests the capacity
+     prediction and the model away from 256 GiB; the design afterwards.
+  3. Both: the design and its simulation now (no hardware needed), and
+     the minimal hardware set when it is approved.
+  4. Neither: keep known order and static pinning, and move to
+     end-to-end evaluation.
+- **Recommendation (mine, not a decision):** alternative 3. The design in
+  simulation costs nothing in storage traffic and has a bound to be
+  measured against; the 64 GiB runs test the one prediction the model is
+  least sure of.
+- **Consequences / open:** any design has to face that the storage
+  servers' memory is not under this project's control and that the model
+  of it is biased behind caches that take the short reuses.
+
+## D014: Whether complementary known order goes into the prototype (deferred by the user)
+
+- **Decision ID:** D014
+- **Date:** 2026-12-02
+- **Status:** **Deferred** (decision of the user, task sheet "E017",
+  2026-12-02, evening: "Record D014 as deferred: do not implement
+  complementary caching at this stage."). The rule exists only as
+  classes in two experiments' directories; the simulator's tracked
+  policies and `system/` are unchanged. It was open until then; the
+  text below is kept as it was written while it was open.
+- **Problem:** `2026-12-02-complementary-cache-management` designed the
+  simplest rule that follows from D013 (known order that does not spend
+  a slot on a file which the storage servers are expected to hold at its
+  next use; the expectation comes from the cache's own count of BeeGFS
+  reads and a reach learned from whether its reads come from memory or
+  from disk) and evaluated it in simulation only.
+- **What the simulation says** ([experiments/INDEX.md](experiments/INDEX.md);
+  all of it **[Simulated]**, with the model of the storage servers'
+  memory of 2026-12-01):
+  1. In the project's regime (8 to 40 jobs, servers' memory 0.2 to 0.4
+     of the dataset) the rule leaves the disks less than the better of
+     static pinning and known order at every capacity and in every
+     epoch: 4%, 7%, 12.5%, 15% at 64, 128, 256, 512 GiB on the 40-job
+     sequence, 74% to 95% of the offline reference's saving, with a third
+     to a half of known order's admissions. The learned reach needs no knowledge
+     of the servers and survives wrong starts, 30% wrong observations,
+     and every change of the model that was tried (6.6% to 20.7% at 256
+     GiB).
+  2. **It is not consistent outside that regime**, which the plan had
+     made a condition: with 2 jobs it gains nothing and is up to 3.4%
+     worse than the better existing policy in two configurations; with a
+     servers' memory of 0.84 of the dataset static pinning is better.
+  3. The size of the saving is not established: at 64 and 128 GiB it is
+     inside the model's validation tolerance, and no run of the rule on
+     real storage exists. It trades cache hits for reads that the
+     storage servers answer from memory, so BeeGFS serves more requests
+     than behind known order; what that does to throughput is not
+     modelled.
+- **Alternatives for the user:**
+  1. Leave the rule where it is. Run the capacity test of D013
+     (static pinning and known order at 64 GiB, one direct run; about
+     5.3 TB) with one addition that costs no storage traffic: the
+     clients log the time of every read they send to BeeGFS. The run
+     then also tests the rule's premise on real storage (can a reader
+     tell a read from memory from a read from disk under load, and do
+     the servers keep a file for the reach the rule learns), by
+     replaying the rule's prediction over the logged reads. Decide on
+     the prototype afterwards.
+  2. Refine the rule in simulation first (a reach learned for the disk
+     reads it causes instead of for balanced errors; a condition for few
+     jobs and for a large servers' memory), with its own criteria
+     written before the runs.
+  3. Put the rule into the simulator's tracked code and the cache server
+     now and compare static pinning, known order, and the rule at 256
+     GiB in steady state (about 14 TB with one direct run, by the rates
+     of the earlier steady-state runs).
+  4. Drop it; keep known order and static pinning.
+- **Recommendation (mine, not a decision):** alternative 1, with
+  alternative 2 beside it since it costs no storage traffic. By the
+  plan's own rule (written before the runs) a hardware test of the
+  policy is not proposed while it fails the no-harm criterion. The
+  capacity run is needed anyway and gives the premise test for free.
+- **Consequences / open:** in the prototype the rule would need the
+  read outcome from the clients (with client-side admission the job's
+  node reads the file and knows the time; a field in the PUT or a small
+  report would carry it). Not designed.
+- **Evidence added on 2026-12-02 (afternoon) by
+  `2026-12-02-capacity-scaling-runtime-residency`**, which ran
+  alternative 1 and, beside it, alternative 2:
+  1. **[Observed]** The read outcome is not in the read's time. Under 40
+     jobs a read answered from the storage servers' memory takes 276 to
+     367 ms (3 ms without load) and overlaps the reads from disk; the
+     best threshold is wrong for 60% to 67% of one kind or the other.
+     Replayed over the measured reads, the rule's estimator returns a
+     reach between 0.002 and 0.82 of the file count depending on the
+     threshold. With a threshold that is right without load the rule
+     silently becomes known order.
+  2. **[Observed, as sums]** The other half of the premise holds: the
+     servers keep a file read once for 0.32 to 0.35 of the file count
+     in later reads, as the model has it.
+  3. **[Simulated]** A refined rule (`exp`: expected saving from a
+     learned curve) is better than the rule in 51 of 60 cells and still
+     fails the no-harm criterion in 4; one failure (2 jobs, first epoch,
+     512 GiB, +38%) is not explained. With read outcomes wrong at the
+     measured rates, as independent errors, the rules keep 56% to 94% of
+     their saving at 256 GiB.
+  4. **[Observed]** At 64 GiB on the equal read path the capacity model
+     was right for both existing policies. But the policy that left more
+     to the servers' memory (static pinning, 3.7% fewer disk reads per
+     sample) was not faster: its disk rate was 4.4% lower. A
+     complementary rule leaves still more to the servers' memory, so
+     its simulated saving in disk reads (11% to 13% at 256 GiB) is not
+     yet a saving in time; the existing policies at 256 GiB have to be
+     measured first.
+- **Recommendation after that evidence (mine, not a decision):**
+  alternative 4 for now. Do not put a complementary rule into the
+  prototype: it has no usable signal and is not consistent. Keep the
+  classes in the two experiments' directories. If it is taken up again,
+  the next step is simulation of an estimator that works on sums with
+  references the cache makes itself, in a closed loop, before any
+  hardware. **The status stays open until the user decides.**
+- **Decided on 2026-12-02 (evening): deferred.** No complementary rule
+  is implemented at this stage, in the prototype or in the simulator's
+  tracked code. Known order and static pinning stay the policies; see
+  D016. Taking it up again needs a new decision of the user.
+
+## D015: The capacity test at 64 GiB runs inside a hard read limit; what follows from it
+
+- **Decision ID:** D015
+- **Date:** 2026-12-02
+- **Status:** **Decided by the user** for the experiment (task sheet of
+  2026-12-02): the minimal hardware experiment (direct BeeGFS 15 min,
+  static pinning 30 min, known order 35 min at 64 GiB, 40 emulated jobs,
+  both client options) with the time of every client-side BeeGFS read
+  recorded; **5.3 TB as the total read limit, preparation and validation
+  included, cumulative traffic watched, approval before exceeding it**;
+  disk counters on as many storage servers as possible; no further large
+  run; a limited refinement of the complementary rule in simulation; no
+  such rule in the prototype. **Open:** the next hardware experiment
+  (last item).
+- **How the limit was kept:** a watchdog read this user's BeeGFS counter
+  every 10 s and ended the running run through a stop file in the jobs'
+  harness at 5,240 GB. It was needed: known order was ended after 33 of
+  its 35 minutes, and the experiment read 5.25 TB.
+  **Practice from now on (mine):** every run that can pass an approved
+  limit gets this watchdog; analysis and simulations work on local
+  copies, so that they add nothing to the counter.
+- **Outcome** ([experiments/INDEX.md](experiments/INDEX.md)): the
+  capacity predictions hold at 64 GiB for both policies; static pinning
+  and known order are equivalent there (460 and 463 samples/s, 1.62 and
+  1.68 MB of disk reads per sample); the disks delivered nearly the same
+  under both on the equal read path (4.4% apart, known order the higher,
+  which cancelled static pinning's saving in disk reads per sample); a
+  client cannot tell memory from disk by a read's time under load; the
+  refined rule is not consistent.
+- **Consequences:**
+  1. The model of 2026-12-01 is accepted for planning at capacities
+     without measurements, with its known limits (it predicts disk reads
+     per sample, not throughput; a run that fills the servers' memory is
+     5 points off).
+  2. Read times are not used as a residency signal. Sums are (the share
+     from throughput; reference classes), as exploration only.
+  3. A direct run meant as a reference must start on storage servers
+     whose memory already holds the dataset, or be long enough to fill
+     it (about 15 minutes at these rates): place it after a cache run.
+  4. D014: recommendation changed to "not now" (see there).
+- **Open, needs the user's approval:** static pinning (25 min) and known
+  order (35 min) at **256 GiB** on the read path of D011, about 4.2 TB:
+  the second capacity on one read path (the model: 1.27 and 1.33 MB of
+  disk reads per sample, about 600 and 580 samples/s at the disk rate of
+  2026-12-02, against 460 at 64 GiB), the lead of known order over
+  static pinning that has been open since 2026-11-27, and whether the
+  model's bias behind known order at 256 GiB belonged to the old read
+  path. This is not the rerun that D012 excludes: the read path, the
+  second capacity, and a prediction to test are new. A smaller form
+  (static pinning alone, 2.2 TB) answers capacity and not the policy.
+  **Revised on 2026-12-02 (evening) in D016:** the user asked for this
+  experiment to be planned with durations taken from the earlier time
+  series; 4.2 TB is too little (D016).
+
+## D016: Capacity validation at 256 GiB comes next, then GPU training; the complementary rule is deferred
+
+- **Decision ID:** D016
+- **Date:** 2026-12-02
+- **Status:** **Items 1 to 4 decided by the user** (task sheet "E017",
+  2026-12-02, evening). **Item 5 decided by the user on 2026-12-02,
+  23:10: option A, a hard limit of 6.5 TB. The series has not been
+  started: the conditions for it were not met that night (below).**
+- **Problem:** after the capacity test at 64 GiB (D015) three things
+  were open: whether a complementary rule goes into the prototype
+  (D014), what the next hardware experiment is, and how long its runs
+  have to be (the earlier proposal: static pinning 25 min, known order
+  35 min, 4.2 TB).
+- **Decided:**
+  1. D014 is **deferred**: complementary caching is not implemented at
+     this stage.
+  2. Known order and asynchronous prefetching are kept (the mechanism
+     of D009 is unchanged).
+  3. No new replacement policy is introduced, and BeeGFS is not
+     optimized further.
+  4. Priorities: **capacity validation** (64 GiB to 256 GiB on the
+     client-side read path: static pinning and known order at 256 GiB,
+     the 64 GiB runs of 2026-12-02 as the reference, a short direct
+     reference if needed for the storage conditions), **then real GPU
+     training**. Run lengths come from the time series of
+     `2026-11-25-steady-state-cache-evaluation`; measurements are cycle
+     averages where a run oscillates; cumulative traffic is watched; the
+     plan and the budget are presented before any launch.
+- **What the planning found**
+  ([experiments/INDEX.md](experiments/INDEX.md), experiment
+  `2026-12-02-capacity-scaling-validation`; no hardware run yet):
+  1. **[Observed, 2026-11-26/27, old read path]** Static pinning's
+     warm-up is the storage servers' memory adapting to the pinned set:
+     within 2% of the final level after 1.24 TB of BeeGFS reads (minute
+     19; at 64 GiB on 2026-12-02: 1.32 TB, minute 18). A 25-minute run
+     would have reported it 2.2% low. Known order has its first trough
+     after 1.11 N requests and then cycles of 0.69 N requests (N =
+     524,288); the first whole cycle is already at the level (605.5,
+     599.0, 604.0, 600.5 samples/s), and only a window of whole cycles
+     gives it.
+  2. **[Simulated, with an analytical closure for the rate]** At 256 GiB
+     the model has static pinning at 1.27 MB and known order at 1.29 to
+     1.30 MB of disk reads per sample (64 GiB, measured: 1.62 and 1.68),
+     the two policies within 1% to 2.5% of each other at an equal disk
+     rate, and a direct run after the cache runs steady from its second
+     minute.
+- **Consequences (mine, for the plan):**
+  1. Run ends are set by progress, not by a planned time: static
+     pinning ends ten minutes after it has read 1.6 TB; known order
+     ends after its first trough and two whole cycles (2.56 N requests).
+     Each has one conditional extension, taken only if a stability check
+     fails and the budget has room.
+  2. Order: static pinning, known order, direct (the direct reference
+     starts on servers whose memory holds the dataset, D015; known
+     order starts from a state the model can follow).
+  3. The direct reference (8 minutes, 0.6 to 0.7 TB) is proposed as
+     necessary: without it the two days share no configuration, and a
+     difference in disk rate between them cannot be told from an effect
+     of the capacity.
+- **Item 5, the read limit.** Expected 5.2 to 5.5 TB for the base plan
+  (static pinning 2.4 to 2.6 TB, known order 2.2 TB, direct 0.6 to 0.7
+  TB, preparation 0.05 TB). Options offered: A, 6.5 TB (base plan and
+  room for the two conditional extensions), B, 5.7 TB (base plan only),
+  C, 5.0 TB (no direct reference). Each is a hard total with the
+  watchdog of D015.
+  **Decided by the user on 2026-12-02, 23:10: option A, 6.5 TB,
+  preparation, validation, and conditional extensions included.** With
+  it: complete oscillation cycles for known order; the direct reference
+  stays; an extension only when necessary and inside the remaining
+  budget; sufficient Slurm time before the start; policies and
+  direction unchanged; after this experiment, larger CXL capacity and
+  real GPU training.
+- **Not started on 2026-12-02 (mine, under that approval):** at 23:11
+  to 23:22 three conditions failed. The user's job that holds c28 had
+  58 minutes left (the series needs about 1 h 50 min, and the node's
+  epilog kills every process of the user on c28 when that job ends).
+  Other users were reading 1.65 GB/s from BeeGFS, against 0.01 GB/s
+  during the 64 GiB reference runs (answered from the storage servers'
+  memory: the monitored disks were idle, so it costs worker threads and
+  an unknown part of that memory, not disk time). 17 of the 39 listed client nodes
+  were idle (20 needed). **Practice from now on (mine):** the series
+  script refuses to start unless the holding job on c28 outlasts the
+  series and other users' BeeGFS read rate is below a threshold (0.10
+  GB/s by default, my choice); a timed run under a foreign load of that
+  size needs a decision of the user.
+  The rehearsal alone ran that night as a functional test of the series
+  script and passed (48.4 GB, counted against the limit).
+- **The user on 2026-12-03 (about 00:55):** the plan and the total of
+  6.5 TB stay (the 48.4 GB included); the series waits until the three
+  launch conditions hold, preferably at a time with low external
+  storage traffic and disk counters on six storage servers; the
+  threshold of 0.10 GB/s stays for now, and if the background load
+  persists the situation is reported before it is relaxed; no further
+  implementation.
+- **State on 2026-12-03, 10:30 (mine; reported to the user):** the
+  background load persists. In 56 checks from 01:05 to 10:06 other users
+  read 0.47 to 1.70 GB/s (median 0.82) and never less than 0.10; the
+  jobs of last night ended and new 12-hour jobs read in their place
+  (limits up to 22:05 today). The reads are answered from the storage
+  servers' memory (data disks idle on the five servers looked at); the
+  active file lists bound the foreign hot set at a third to a half of
+  the servers' memory, not measured. The threshold is unchanged and no
+  run was made. **Decided by the user (2026-12-03, about 11:55): keep
+  waiting at 0.10 GB/s** for a window with Slurm time, client nodes, and
+  disk monitoring coverage; if none comes by the morning of 2026-12-04,
+  the conditions are reported again before the threshold is relaxed;
+  no additional experiment, replacement mechanism, or storage
+  optimization in the meantime. The priority is the capacity comparison
+  under comparable storage conditions.
+- **After it:** real GPU training through the cache (priority 4 of the
+  roadmap) is planned next; it is not designed here.

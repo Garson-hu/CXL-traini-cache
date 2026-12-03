@@ -308,17 +308,17 @@ What the earlier findings say about prefetching, before anything is built:
 |---|---|---|
 | R1 | Concurrent jobs on a shared dataset create reuse that neither static pinning nor recency- or frequency-based policies can exploit. | **[Simulated]** Supported on two real two-job traces, one real eight-job trace, and synthetic compositions. On the trace with unequal speeds the room is smaller; with eight jobs it is larger. |
 | R2 | The information that predicts this reuse is each job's position in its epoch, not per-file history. | **[Simulated]** Supported. |
-| R3 | If each job announces its upcoming order, a shared cache can approach the offline reference online, without touching the order. | **[Simulated]** Supported: within 0.2 points on the real trace with whole-run knowledge, 83% to 96% of the gap with current-epoch knowledge. **[Simulated]** caveat (`2026-11-18-large-working-set-reuse`): that is the cache's own hit rate. With a storage-server memory of 600 GiB modelled behind a 256 GiB cache on the full dataset, known order (49% of the bytes) leaves the disks no less to do than static pinning (15%), because it serves the re-reads the servers would have served; it is ahead when the servers keep 300 GiB or less. Not measured. |
+| R3 | If each job announces its upcoming order, a shared cache can approach the offline reference online, without touching the order. | **[Simulated]** Supported: within 0.2 points on the real trace with whole-run knowledge, 83% to 96% of the gap with current-epoch knowledge. **[Simulated]** caveat (`2026-11-18-large-working-set-reuse`): that is the cache's own hit rate. With a storage-server memory of 600 GiB modelled behind a 256 GiB cache on the full dataset, known order (49% of the bytes) leaves the disks no less to do than static pinning (15%), because it serves the re-reads the servers would have served; it is ahead when the servers keep 300 GiB or less. Not measured. **Update, main comparison of `2026-11-24-large-scale-cache-evaluation` (2026-11-25; 40 emulated jobs, no GPU, 20 minutes per configuration, one run each):** **[Observed]** in the second ten minutes after a cold start known order (49% of the bytes) left the disks less to read per sample than static pinning (1.28 against 1.46 MB) and delivered 23% more samples, with the servers keeping 593 GiB; neither run was steady, and the same model with the measured disk supply still expects them to end close together. Open for the steady state. |
 | R4 | Without the order, per-job epoch progress is enough to get most of the benefit. | **[Simulated]** Not supported: a quarter to two thirds of the gap at 20% capacity and below, and worse than static pinning when datasets overlap only partly. |
-| R5 | Fewer storage reads shorten training when several jobs load shared storage. | **[Hypothesis]** Untested. Depends on storage being the bottleneck. **[Observed]** on the direct BeeGFS path (`2026-11-12-remote-cxl-data-path`): first reads are 16 to 24 times slower than reads of data the storage servers still hold in memory, and the latter arrive at the client's link limit. The condition for R5 is therefore data that is not in the storage servers' memory: datasets beyond that memory, or eviction by other load. **[Observed]** (`2026-11-16-workload-io-validation`): that condition is met for the full dataset, since once-read data left the servers' memory within an hour and the dataset is 2.2 times their memory. The other condition is not met on the GPUs here: one job with a parallel reader does not wait for cold storage (0.4% of the time), and data in host memory gains nothing. First-read supply is shared, 0.74 GB/s at 32 streams. **[Analytical]** Storage limits training from about 15 concurrent jobs on these GPUs, or four A100-class GPUs. **[Observed]** (`2026-11-16-loader-gpu-scaling`): eight concurrent jobs on eight GPU nodes do not wait for cold storage with two or more read streams per job and draw 0.39 GB/s, about half of the shared supply. Jobs with exactly one read stream do wait (26% to 41.5%), and memory-resident data is then 1.35 to 1.70 times faster; a second stream removes the wait without a cache. **[Observed]** with the cache in the path (`2026-11-17-cxl-cache-integration`, 20 jobs, 8 read streams each): supported where the reads avoided are of never-read data (274.5 samples/s directly, 331.4 with half of the bytes from the cache, the memory-resident rate); not supported where the storage servers serve the data fast, which was every case of reuse in that experiment: a warm shared pool (178 GB or 55 GB read from BeeGFS, 331 samples/s either way) and direct reads of data read twice 10 and 50 minutes before or once 95 minutes before (full rate each time, the last against the expectation). A gain of the cache over direct BeeGFS on reused data is not measured; it needs reused data that the storage no longer serves fast. **[Observed]** (`2026-11-18-large-working-set-reuse`): that condition is not reached with 20 jobs even on the full shared dataset (0.8% waiting from direct BeeGFS, the storage servers' memory serving 40% of the bytes); it begins at 26 jobs (3% waiting). The storage stalls 20 jobs only when more than 0.7 to 0.85 of their bytes come from disk. **[Simulated]** From about 32 jobs a 256 GiB cache would bring the disks' load back under their limit. |
+| R5 | Fewer storage reads shorten training when several jobs load shared storage. | **[Hypothesis]** Untested. Depends on storage being the bottleneck. **[Observed]** on the direct BeeGFS path (`2026-11-12-remote-cxl-data-path`): first reads are 16 to 24 times slower than reads of data the storage servers still hold in memory, and the latter arrive at the client's link limit. The condition for R5 is therefore data that is not in the storage servers' memory: datasets beyond that memory, or eviction by other load. **[Observed]** (`2026-11-16-workload-io-validation`): that condition is met for the full dataset, since once-read data left the servers' memory within an hour and the dataset is 2.2 times their memory. The other condition is not met on the GPUs here: one job with a parallel reader does not wait for cold storage (0.4% of the time), and data in host memory gains nothing. First-read supply is shared, 0.74 GB/s at 32 streams. **[Analytical]** Storage limits training from about 15 concurrent jobs on these GPUs, or four A100-class GPUs. **[Observed]** (`2026-11-16-loader-gpu-scaling`): eight concurrent jobs on eight GPU nodes do not wait for cold storage with two or more read streams per job and draw 0.39 GB/s, about half of the shared supply. Jobs with exactly one read stream do wait (26% to 41.5%), and memory-resident data is then 1.35 to 1.70 times faster; a second stream removes the wait without a cache. **[Observed]** with the cache in the path (`2026-11-17-cxl-cache-integration`, 20 jobs, 8 read streams each): supported where the reads avoided are of never-read data (274.5 samples/s directly, 331.4 with half of the bytes from the cache, the memory-resident rate); not supported where the storage servers serve the data fast, which was every case of reuse in that experiment: a warm shared pool (178 GB or 55 GB read from BeeGFS, 331 samples/s either way) and direct reads of data read twice 10 and 50 minutes before or once 95 minutes before (full rate each time, the last against the expectation). A gain of the cache over direct BeeGFS on reused data is not measured; it needs reused data that the storage no longer serves fast. **[Observed]** (`2026-11-18-large-working-set-reuse`): that condition is not reached with 20 jobs even on the full shared dataset (0.8% waiting from direct BeeGFS, the storage servers' memory serving 40% of the bytes); it begins at 26 jobs (3% waiting). The storage stalls 20 jobs only when more than 0.7 to 0.85 of their bytes come from disk. **[Simulated]** From about 32 jobs a 256 GiB cache would bring the disks' load back under their limit. **Update, main comparison of `2026-11-24-large-scale-cache-evaluation` (2026-11-25; 40 emulated jobs, no GPU, 20 minutes per configuration, one run each):** **[Observed]** for emulated demand: with the disks at their limit (0.79 GB/s) the samples delivered follow the disk reads per sample; known order lowered those by 26% and delivered 30% more than direct BeeGFS in the second ten minutes. Not measured with GPU training. |
 | R6 | CXL memory is a good medium for this cache: its capacity raises the hit rate, and a remote CXL cache performs close to remote DRAM. | Second half **[Observed]** (`2026-11-12-remote-cxl-data-path`): remote CXL equals remote DRAM for retrieval and for admission, both limited by the 100 Gb/s link, provided data enters CXL through the CPU and not by NIC writes (those are capped at 4.2 GB/s and starve reads). **[Observed]** in the cache itself (`2026-11-17-cxl-cache-integration`): the same server with its store in CXL memory or in DRAM gives the same hit throughput (12.3 to 12.4 GB/s, 1 to 8 clients), the same hit rates, and the same training speed. First half: hit rates grow with capacity in real training on a small pool (known order 50.6% at 18%, 68.9% at 36%); capacities beyond what DRAM offers (256 and 512 GiB) were not run. |
 | R7 | Keeping each job's order is a requirement in practice, so that the order-changing approach is not available. | **[Assumption]** Unexamined. The value of the known-order policy over a Quiver-style design rests on it wherever jobs have equal speed. |
 | R8 | In real job mixes, speeds differ and datasets overlap only partly often enough for the order-preserving policy to be the better choice on hit rate as well. | **[Simulated]** One real trace with unequal speeds now exists (speed ratio 1.5, produced by two different GPUs): the known-order policy is ahead of the Quiver-inspired replay from 20% capacity upward and behind by 5 points at 10%. How common such mixes are is still unknown; partial overlap is still synthetic only. |
 | R9 | Two-epoch lookahead is available at run time, and what it adds is time for prefetching across epoch boundaries rather than hit rate for replacement. | **[Hypothesis]** for prefetching. For replacement **[Simulated]**, as a bracket only: the simulator has no two-epoch mode; between knowing the rest of the current epoch and knowing the whole run, the byte hit rate at 20% capacity differs by 2.5 and 2.9 points on the two real two-job traces, 1.0 on the eight-job trace, and 0.3 on the twenty-job trace. Availability: the training harness derives every epoch's order from the seed, so later epochs can be announced; not implemented. **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** implemented. **[Observed]** announcement one epoch early is exact and leaves the order untouched. **[Simulated]** for replacement it equals whole-run knowledge on the three CosmoFlow traces (0.1 to 2.9 points over one-epoch lookahead). For prefetching the "time across epoch boundaries" turned out to be worth very little: the prefetcher catches up within a few requests after an epoch is announced; on hardware 661 cut windows against none, no difference in waiting, 2% fewer bytes from BeeGFS. Supported as stated for availability; the benefit is small. |
 | R10 | Asynchronous prefetching into the shared cache removes data stalls that come from read latency while the storage has bandwidth to spare: jobs with few read streams, epoch boundaries, uneven demand. | **[Hypothesis]** No prefetching exists in the simulator or the cache. The regimes exist (**[Observed]**, see section 4). **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** **[Observed]** supported for the one-stream case: four training jobs on their own cold files waited 39.5% directly, 18.7% through the cache without prefetching, 0.5% with it; 99.9% of the prefetches were complete in time. Epoch boundaries and uneven demand: no effect seen at this scale. |
-| R11 | Prefetching does not remove stalls that come from a sustained deficit of storage bandwidth; there only reuse from the cache helps. | **[Analytical]** from the measured supply rule (cold limit divided by the share of bytes from disk). Not tested with a prefetcher. **Update:** **[Simulated]** with the prefetcher in a scheduling model fitted to this project's measurements: 40 jobs on the full dataset wait 24.4% with and without prefetching. Not run on hardware. **Update, pilot of `2026-11-24-large-scale-cache-evaluation`:** **[Observed]** with 40 emulated jobs at the storage limit and an empty cache, 35% of the prefetches were complete when the job asked, and the jobs received 11% fewer samples than directly from BeeGFS in three minutes. Prefetching against no prefetching was not compared there. |
-| R12 | Managed together, replacement and prefetching do better than either alone, and their contributions can be measured separately. | **[Hypothesis]** **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** the contributions separate cleanly on hardware (replacement decides what is served again without a storage read: 47% of the bytes; prefetching decides whether the rest arrives before it is asked for: 99.9%). "Better together" has a cost: with prefetching the cache read 8% to 11% more from BeeGFS than with replacement alone, because prefetched files take slots from files kept for reuse. Prefetching without known-order replacement was not run. |
-| R13 | The gain of prefetching survives the comparison with a loader that reads with enough streams of its own. | **[Hypothesis]**, and the main risk: **[Observed]** more read streams in the job removed the stall in every case measured so far in which the storage was below its limit. **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** **[Observed]** not supported at this scale: a direct job with eight read streams waited 0.5%, the same as the one-stream job behind the prefetching cache. |
+| R11 | Prefetching does not remove stalls that come from a sustained deficit of storage bandwidth; there only reuse from the cache helps. | **[Analytical]** from the measured supply rule (cold limit divided by the share of bytes from disk). Not tested with a prefetcher. **Update:** **[Simulated]** with the prefetcher in a scheduling model fitted to this project's measurements: 40 jobs on the full dataset wait 24.4% with and without prefetching. Not run on hardware. **Update, pilot of `2026-11-24-large-scale-cache-evaluation`:** **[Observed]** with 40 emulated jobs at the storage limit and an empty cache, 35% of the prefetches were complete when the job asked, and the jobs received 11% fewer samples than directly from BeeGFS in three minutes. Prefetching against no prefetching was not compared there. **Update, main comparison of `2026-11-24-large-scale-cache-evaluation` (2026-11-25; 40 emulated jobs, no GPU, 20 minutes per configuration, one run each):** **[Observed]** supported: known order with and without prefetching delivered the same (596 and 597 samples/s, 11% waiting) and read the same from BeeGFS (0.89 and 0.88 GB/s); no prefetch was wasted, half were late. |
+| R12 | Managed together, replacement and prefetching do better than either alone, and their contributions can be measured separately. | **[Hypothesis]** **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** the contributions separate cleanly on hardware (replacement decides what is served again without a storage read: 47% of the bytes; prefetching decides whether the rest arrives before it is asked for: 99.9%). "Better together" has a cost: with prefetching the cache read 8% to 11% more from BeeGFS than with replacement alone, because prefetched files take slots from files kept for reuse. Prefetching without known-order replacement was not run. **Update, main comparison of `2026-11-24-large-scale-cache-evaluation` (2026-11-25; 40 emulated jobs, no GPU, 20 minutes per configuration, one run each):** **[Observed]** at the storage limit the two together did no better than replacement alone. Prefetching without known-order replacement was again not run. |
+| R13 | The gain of prefetching survives the comparison with a loader that reads with enough streams of its own. | **[Hypothesis]**, and the main risk: **[Observed]** more read streams in the job removed the stall in every case measured so far in which the storage was below its limit. **Update, `2026-11-24-two-epoch-lookahead-prefetch`:** **[Observed]** not supported at this scale: a direct job with eight read streams waited 0.5%, the same as the one-stream job behind the prefetching cache. **Update, main comparison of `2026-11-24-large-scale-cache-evaluation` (2026-11-25; 40 emulated jobs, no GPU, 20 minutes per configuration, one run each):** **[Observed]** not supported at 40 jobs either: every job had eight read streams and prefetching added nothing. |
 
 ## 6. Potential contributions
 
@@ -358,9 +358,9 @@ together, order-changing coordination wins.
 | Storage is not the bottleneck in any realistic multi-job setting here | Fewer reads do not buy time. No end-to-end result. Status 2026-11-16: not the bottleneck for one job on the available GPUs; the threshold is about 15 concurrent jobs (analytical). The user fixed the direction on 2026-11-12; the consequence drawn is the evaluation setup proposed in [decisions.md](decisions.md), D006. |
 | Remote CXL performs like remote DRAM, and DRAM of that size is available | "Why CXL" has no answer beyond cost. |
 | Sharing a dataset between concurrent jobs is rare on the target systems | The setting is not worth a system. |
-| A loader with enough read streams removes every stall that prefetching could hide, and the only stalls left are sustained bandwidth deficits | Prefetching adds nothing end to end (R13 fails, R11 holds). The mechanism falls back to replacement. |
+| A loader with enough read streams removes every stall that prefetching could hide, and the only stalls left are sustained bandwidth deficits | Prefetching adds nothing end to end (R13 fails, R11 holds). The mechanism falls back to replacement. Status 2026-11-25: this is what the measurements show so far (four training jobs below the storage limit; 40 emulated jobs at it). No case has been measured in which prefetching adds to a loader with eight read streams. |
 | Prefetches seldom finish before their deadline when the storage is loaded, or evict data that is needed sooner | Joint management does not work as described (R12 fails); prefetching would have to be restricted to times of spare bandwidth. |
-| With the storage servers' memory behind the cache, the combined mechanism leaves the disks as much to do as static pinning (as the simulation of 2026-11-18 says for replacement alone) | The end-to-end case would rest on systems whose storage servers keep less than the cache; to be stated as a finding. |
+| With the storage servers' memory behind the cache, the combined mechanism leaves the disks as much to do as static pinning (as the simulation of 2026-11-18 says for replacement alone) | The end-to-end case would rest on systems whose storage servers keep less than the cache; to be stated as a finding. Status 2026-11-25: in the second ten minutes after a cold start it left the disks less to do (26% fewer disk reads per sample than direct, static pinning 15% fewer), but 46% of what the cache served replaced what the servers' memory had been serving, and the steady state was not reached. Status 2026-11-27 (`2026-11-25-steady-state-cache-evaluation`, steady state, emulated demand, replacement only): **this holds for the disk reads per sample and not for the throughput.** Known order leaves the disks 5% less to do per sample than static pinning (93% of what it serves beyond static pinning had come from the servers' memory) and still delivered 22% more, because its runs drew more from the disks; that part is tied to the prototype's read path and to that night's storage. The lead that belongs to the policy is between 6% and 22%. |
 
 ## 8. Open design questions (not decided)
 
@@ -418,9 +418,108 @@ Added with the refinement of 2026-11-24:
 | What the storage does | — | **[Observed]** cold limit 0.66 to 0.86 GB/s set by one server; supply = limit divided by the share of bytes from disk; 20 jobs on the full shared dataset do not wait, 26 begin to; latency-bound waiting with one or two read streams per job | Any of this with prefetching in the path |
 | Non-evictable famfs mode | In the earlier FitCache code, outside this repository | Not by this project | Whether and where this project can run it (no famfs mount it may use) |
 
+Update 2026-11-25 (main comparison of `2026-11-24-large-scale-cache-evaluation`, emulated demand):
+replacement, two-epoch lookahead, and prefetching have now run with 40 jobs
+on the full dataset at the storage limit. Measured: known order ahead of
+static pinning and of direct BeeGFS in the second ten minutes; prefetching
+and the longer lookahead without effect there; the storage servers' memory
+serving 41% of a direct run's bytes and losing most of that role behind
+known order. Not yet: a steady state of any cache configuration, GPU
+training at that scale, jobs that do not start together.
+
+Update 2026-11-27 (`2026-11-25-steady-state-cache-evaluation`, emulated
+demand, replacement without prefetching): the steady state of static
+pinning and known order has been measured, with a common start and with
+staggered arrivals. Known order delivered 22% more than static pinning in
+both. Per sample it saves 40% of the BeeGFS reads and 5% of the disk
+reads against static pinning: what soonest-next-use selects is what the
+storage servers' memory holds anyway, while static pinning's hits are
+disk reads saved almost in full. How much of the 22% belongs to the policy is
+open (between 6% and 22%), because the read path of the prototype and the
+state of the storage that night are in it. The scheduling model predicted
+the wrong winner; it is right about the cache and wrong about the
+storage. Not yet: the comparison with the read path taken out, GPU
+training at that scale, a DRAM cache of the same size.
+
+Update 2026-12-01 (`2026-12-01-direct-bypass-data-path`, request
+generators and emulated demand): the read path has been taken out of the
+comparison. A job's node now reads every miss itself (direct bypass for
+what the cache does not store, client-side admission for what it stores,
+decisions D010 and D011), no decision changes, and in a cold mix a stored
+miss waits as long as a direct read. The old path cost its reads 4% to 5%
+in short tests, less than the difference in disk rate of 2026-11-26/27,
+which stays unexplained. The idea and its mechanism are unchanged. What
+the measurements point at is the finding of 2026-11-27: soonest-next-use
+keeps what the storage servers' memory holds anyway. Whether the cache can
+be managed so that its capacity becomes disk reads saved next to that
+memory is a question for simulation first; **no new policy is proposed
+before that** (decision D012), and known order stays the baseline.
+
+Update 2026-12-01, later (`2026-12-01-capacity-scaling-reuse-analysis`,
+simulation and analysis of existing measurements, no hardware): the
+question of the last paragraph has a first answer. (1) Known order with
+one-epoch lookahead is already at the offline optimum of hits inside an
+epoch, at 64 to 512 GiB; and for many jobs one-epoch lookahead shows 99%
+of the next uses that matter, two epochs add about 8 / J points for J
+jobs, more than two nothing. More knowledge of the future is therefore
+not where a gain is. (2) What the disks are spared follows the capacity:
+static pinning 1.60 to 0.82 MB of disk reads per sample from 64 to 512
+GiB, known order within about 8% of it at every capacity, because 57% to
+95% of what known order serves would have come from the storage servers'
+memory. (3) An offline reference that keeps what the storage servers'
+memory will not hold spares the disks 13% and 20% more than the better
+existing policy at 256 and 512 GiB. So the mechanism of this idea
+(announced order) has the information a complementary rule would need;
+what would change is the objective of replacement, from the soonest next
+use to the soonest next use that the storage will not serve from memory.
+**That is a hypothesis about a policy that does not exist**; whether to
+design it is the user's decision (D013), and known order stays the
+baseline.
+
+Since 2026-12-02 such a rule exists **in simulation only**
+(`2026-12-02-complementary-cache-management`, asked for by the user; the
+idea and the three questions are unchanged, and the cache server's policy
+is unchanged). It is known order with one test at admission: a file is
+not stored if the storage servers are expected to hold it at its next
+use, where the expectation comes from the cache's own count of BeeGFS
+reads and a reach learned from whether its reads are answered from
+memory or from disk. **[Simulated]** With 8 to 40 jobs it leaves the
+disks 4% to 15% less than the better of static pinning and known order
+at 64 to 512 GiB and gets 74% to 95% of the offline reference's saving;
+with 2 jobs it gains nothing and can lose 3%, and with a servers' memory
+that holds most of the dataset static pinning is better. It is not
+proposed for the prototype (decision D014, deferred by the user on
+2026-12-02); its premise has not
+been tested on real storage. **[Observed]** the same day: a 256 GiB
+store in CXL memory serves and admits as a DRAM store does, so what CXL
+memory contributes to this idea is capacity.
+
+The premise was tested on real storage that afternoon
+(`2026-12-02-capacity-scaling-runtime-residency`; the idea and the three
+questions are unchanged). **[Observed]** One half of it holds: the
+storage servers keep a file that was read once for 0.32 to 0.35 of the
+dataset's file count in later reads, as the model has it. The other half
+does not: once the storage is the limit, a client cannot tell from the
+time of a read whether the file came from the servers' memory or from
+disk (276 to 367 ms against 478 to 567 ms, overlapping; 3 ms against 34
+ms without load), so the rule's estimator has nothing to learn from.
+**[Simulated]** A refined rule (expected saving from a learned curve) is
+better than the first one and still not consistent. **No complementary
+rule is proposed for the prototype.** The same run measured the idea's
+existing mechanism at a second capacity: at 64 GiB known order serves
+26% of the requests from CXL memory and delivers what static pinning
+delivers (463 and 460 of 672 samples/s), exactly as the capacity model
+predicted, because at that capacity its hits are files the storage
+servers' memory would have served. Whether reuse-aware replacement pays
+at 256 GiB when the read path is equal is the open question that
+follows, and it needs hardware.
+
 The experiments that are needed next are in
-[experiment_plan.md](experiment_plan.md), "Extension: two-epoch lookahead and
-asynchronous prefetching".
+[experiment_plan.md](experiment_plan.md), "Refocused roadmap (2026-12-01)":
+capacity scaling, cache management next to the storage servers' memory,
+cross-epoch reuse, and end-to-end evaluation. The section "Extension:
+two-epoch lookahead and asynchronous prefetching" there is the record of
+the work up to 2026-12-01.
 
 ## 10. Non-goals
 
