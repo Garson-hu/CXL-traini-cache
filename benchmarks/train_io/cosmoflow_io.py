@@ -217,9 +217,11 @@ class Pipeline:
         self.compression = cfg["data"].get("compression", "GZIP")
         self.trace_file, self.epoch, self.pos = trace_file, 0, 0
         self.names = [os.path.basename(p) for p in files]
-        self.cache, self.cache_kinds = None, [0, 0, 0, 0, 0]
+        self.cache, self.cache_kinds = None, [0] * 9      # index: how a request was served (1 to 4; 7, 8: read by this client)
+        self.cache_paths, self.cache_flags, self.cache_puts_not_taken = None, 0, 0
         self.cache_announced = set()
         self.cache_requests = [] if getattr(args, "cache_request_log", False) else None
+        self.read_log = [] if getattr(args, "read_log", False) else None   # --read-log: every file read of pipeline map
         if args.pipeline == "cache" and dataset_name == "train":   # file bytes come from the cache server
             sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "system"))
             from cc_client import CacheClient
@@ -227,6 +229,12 @@ class Pipeline:
             self.obj_ids = np.array([ids[p] for p in files], dtype=np.int64)   # object identifier = line of the catalog
             self.cache = CacheClient(open(args.cache_addr_file).read().strip(), lib=args.cache_lib or None,
                                      nbuf=max(16, 2 * args.read_par))
+            from cc_client import miss_flags
+            # direct bypass: this job reads bypassed files itself; client-side admission: also the files the cache
+            # stores, and sends them to the cache server
+            self.cache_flags = miss_flags(getattr(args, "cache_bypass", "server"), getattr(args, "cache_admit", "server"))
+            if self.cache_flags:
+                self.cache_paths = [line.split()[0].encode() for line in open(args.cache_catalog) if line.strip()]
             self.cache.register(args.cache_job, args.seed, len(files), len(files) * args.epochs)
 
     def order(self, epoch, shuffle=True):
@@ -255,29 +263,58 @@ class Pipeline:
     def _cache_fetch(self, epoch, pos, obj):
         """The bytes of one file from the cache server. Called by up to read_par threads at once; the request
         itself runs outside the interpreter lock."""
+        path = self.cache_paths[int(obj)] if self.cache_paths is not None else None
         if self.cache_requests is None:
-            data, kind = self.cache.get(self.args.cache_job, int(epoch), int(pos), int(obj))
+            data, kind = self.cache.get(self.args.cache_job, int(epoch), int(pos), int(obj), path, self.cache_flags)
             self.cache_kinds[kind] += 1
             return data
         import ctypes                        # --cache-request-log: the same call, with its timings kept
         t = time.time()
-        p, n, res = self.cache.get_raw(self.args.cache_job, int(epoch), int(pos), int(obj))
+        p, n, res = self.cache.get_raw(self.args.cache_job, int(epoch), int(pos), int(obj), path, self.cache_flags)
         try:
             data = ctypes.string_at(p, n)
         finally:
             self.cache.release(res.buf)
         self.cache_kinds[res.kind] += 1
+        self.cache_puts_not_taken += res.put_ret < 0
         self.cache_requests.append((t, int(epoch), int(pos), res.kind, n, res.ns_client, res.ns_srv_total, res.ns_srv_wait,
-                                    res.ns_srv_io, res.ns_srv_bulk))
+                                    res.ns_srv_io, res.ns_srv_bulk, res.ns_local_io, res.ns_put))
         return data
 
     def write_cache_requests(self, path):
         """One line per request to the cache server: when it was sent, how it was served (1 hit, 2 miss admitted,
-        3 miss bypassed, 4 hit that waited for a running read), and where its time went. All times in ms."""
+        3 miss bypassed and read by the server, 4 hit that waited for a running read, 7 miss bypassed and read by this
+        job from its own node, 8 miss admitted, read by this job and sent to the server), and where its time went. All
+        times in ms; client_read_ms is the job's own file read, client_put_ms its sending of the file to the server."""
         with open(path, "w") as f:
-            f.write("t_unix,epoch,pos,kind,bytes,client_ms,server_total_ms,server_wait_ms,server_io_ms,server_bulk_ms\n")
+            f.write("t_unix,epoch,pos,kind,bytes,client_ms,server_total_ms,server_wait_ms,server_io_ms,server_bulk_ms,client_read_ms,client_put_ms\n")
             for r in sorted(self.cache_requests):
                 f.write(f"{r[0]:.6f},{r[1]},{r[2]},{r[3]},{r[4]}," + ",".join(f"{x / 1e6:.3f}" for x in r[5:]) + "\n")
+
+    def _log_read(self, idx, t0, t1):
+        self.read_log.append((float(t0), self.epoch, int(idx), float(t1) - float(t0)))
+        return idx
+
+    def _read_record_timed(self, path, idx):
+        """As _read_record, with the wall-clock time before and after the read of the file kept (--read-log). The
+        read itself is the same operation (tf.io.read_file); the control dependencies only fix the order."""
+        tf = self.tf
+        t0 = tf.timestamp()
+        with tf.control_dependencies([t0]):
+            raw = tf.io.read_file(path)
+        with tf.control_dependencies([raw]):
+            t1 = tf.timestamp()
+        done = tf.numpy_function(self._log_read, [idx, t0, t1], tf.int64)
+        with tf.control_dependencies([done]):
+            return self._inflate(raw)
+
+    def write_read_log(self, path):
+        """One line per file read by pipeline map: when the read began, the epoch, the file (line of the file list),
+        its bytes, and the time of the read in ms (open, read to the end, close, as tf.io.read_file does them)."""
+        with open(path, "w") as f:
+            f.write("t_unix,epoch,file,bytes,read_ms\n")
+            for t, e, i, d in sorted(self.read_log):
+                f.write(f"{t:.6f},{e},{i},{self.sizes[i]},{1e3 * d:.3f}\n")
 
     def dataset(self, epoch, order):
         tf, a = self.tf, self.args
@@ -306,7 +343,10 @@ class Pipeline:
             ds = ds.map(self.parse, num_parallel_calls=a.parse_par)
             return ds.batch(a.batch_size, drop_remainder=True).prefetch(a.prefetch)
         if a.pipeline in ("map", "cache"):   # exactly read_par files are read and decompressed at a time; asynchronous, with prefetch
-            ds = ds.map(lambda f, i: self._read_record(f), num_parallel_calls=a.read_par)
+            if self.read_log is not None:
+                ds = ds.map(self._read_record_timed, num_parallel_calls=a.read_par)
+            else:
+                ds = ds.map(lambda f, i: self._read_record(f), num_parallel_calls=a.read_par)
             ds = ds.map(self.parse, num_parallel_calls=a.parse_par)
             return ds.batch(a.batch_size, drop_remainder=True).prefetch(a.prefetch)
         ds = ds.interleave(reader, cycle_length=a.read_par, block_length=1, num_parallel_calls=a.read_par)
@@ -338,8 +378,14 @@ def mode_loader(args):
     if args.step_log:      # one line per batch, as the training mode writes it (no loss; "compute" is the emulated step)
         sf = open(out_path(args, "steps", "csv"), "w")
         sf.write("epoch,step,t_start_unix,data_wait_s,compute_s\n")
+    df = None
+    if args.batch_digest:  # a checksum of every batch as delivered: two runs delivered the same samples in the same order if these agree
+        import zlib
+        df = open(out_path(args, "digest", "csv"), "w")
+        df.write("epoch,step,crc32_x,crc32_y\n")
     if args.start_unix:
         time.sleep(max(0.0, args.start_unix - time.time()))
+    stop, stop_check = False, 0.0          # --stop-file: looked for at most once a second
     for e in range(args.epochs):
         order = pipe.order(e)
         it = iter(pipe.dataset(e, order))
@@ -347,8 +393,10 @@ def mode_loader(args):
         c0, r0, t0, blocked, done = time.process_time(), proc_rchar(), time.perf_counter(), 0.0, 0
         for step in range(steps):
             tb, tu = time.perf_counter(), time.time()
-            next(it)
+            batch = next(it)
             w = time.perf_counter() - tb
+            if df:
+                df.write(f"{e},{step},{zlib.crc32(batch[0].numpy().tobytes())},{zlib.crc32(batch[1].numpy().tobytes())}\n")
             blocked += w
             done = step + 1
             c = 0.0
@@ -362,7 +410,10 @@ def mode_loader(args):
                     time.sleep(c)
             if sf:
                 sf.write(f"{e},{step},{tu:.6f},{w:.6f},{c:.6f}\n")
-            if args.max_seconds and time.perf_counter() - t0 >= args.max_seconds:
+            if args.stop_file and time.perf_counter() >= stop_check:
+                stop_check = time.perf_counter() + 1.0
+                stop = os.path.exists(args.stop_file)
+            if stop or (args.max_seconds and time.perf_counter() - t0 >= args.max_seconds):
                 break
         wall, cpu, rchar = time.perf_counter() - t0, time.process_time() - c0, proc_rchar() - r0
         n = done * args.batch_size
@@ -372,10 +423,13 @@ def mode_loader(args):
         print(f"loader {args.label} epoch {e}: {n} samples in {wall:.2f} s = {n / wall:.2f} samples/s "
               f"({nbytes / 1e9 / wall:.3f} GB/s), cpu {cpu / n * 1e3:.1f} ms/sample, blocked {blocked:.1f} s", flush=True)
         del it
-        if args.max_seconds and args.max_seconds_ends_run and wall >= args.max_seconds:
-            break                      # the time limit ends the run, not only this epoch
+        if stop or (args.max_seconds and args.max_seconds_ends_run and wall >= args.max_seconds):
+            break                      # the time limit (or the stop file) ends the run, not only this epoch
     if pipe.cache_requests is not None:
         pipe.write_cache_requests(out_path(args, "requests", "csv"))
+    if pipe.read_log is not None:
+        pipe.write_read_log(out_path(args, "reads", "csv"))
+    info["stopped_by_stop_file"] = stop
     info["end_unix"] = time.time()
     json.dump(info, open(json_path, "w"), indent=1)
 
@@ -503,7 +557,7 @@ def mode_train(args):
         ef.write(f"{e},{n},{nbytes},{wall:.3f},{n / wall:.3f},{nbytes / 1e9 / wall:.4f},{sum(waits):.3f},{sum(comps):.3f},"
                  f"{sum(waits) / (sum(waits) + sum(comps)):.4f},{cpu:.2f},{rchar},{(steps - skip) * args.batch_size / (sw + sc):.3f},"
                  f"{sw / (sw + sc):.4f},{valid_wall:.2f},{loss:.5f},"
-                 f"{pipe.cache_kinds[1] + pipe.cache_kinds[4] - k0[1] - k0[4]},{pipe.cache_kinds[2] + pipe.cache_kinds[3] - k0[2] - k0[3]}\n")
+                 f"{pipe.cache_kinds[1] + pipe.cache_kinds[4] - k0[1] - k0[4]},{sum(pipe.cache_kinds[k] - k0[k] for k in (2, 3, 7, 8))}\n")
         ef.flush()
         sf.flush()
         if trace:
@@ -515,6 +569,8 @@ def mode_train(args):
     if pipe.cache is not None:
         info["cache"] = dict(job=args.cache_job, catalog=args.cache_catalog, hits=pipe.cache_kinds[1], hits_waited=pipe.cache_kinds[4],
                              misses_admitted=pipe.cache_kinds[2], misses_bypassed=pipe.cache_kinds[3],
+                             misses_bypassed_read_by_this_job=pipe.cache_kinds[7],
+                             misses_admitted_read_by_this_job=pipe.cache_kinds[8], puts_not_taken=pipe.cache_puts_not_taken,
                              accesses_counted_by_server=pipe.cache.end(args.cache_job))
     json.dump(info, open(json_path, "w"), indent=1)
 
@@ -531,6 +587,12 @@ def main():
     ap.add_argument("--cache-catalog", help="cache: the server's catalog (path bytes per line); object identifier = line number")
     ap.add_argument("--cache-job", type=int, default=0, help="cache: numeric job identifier, unique among the server's jobs")
     ap.add_argument("--cache-lib", help="cache: path of libcc_client.so (default: under $CXL_TRAINING_DATA_ROOT/tmp/build/cxlcache)")
+    ap.add_argument("--cache-bypass", choices=("server", "client"), default="server",
+                    help="cache: who reads a file the cache bypasses: the cache server (centralized path) or this job from "
+                         "its own node (direct bypass). Hits and admitted misses are served by the server in both")
+    ap.add_argument("--cache-admit", choices=("server", "client"), default="server",
+                    help="cache: who reads a file the cache stores: the cache server, which sends it to this job, or this job "
+                         "from its own node, which then sends it to the cache server (client-side admission)")
     ap.add_argument("--cache-lookahead", type=int, choices=(1, 2), default=1,
                     help="cache: epochs of the file order announced ahead (1: the current epoch at its start; 2: also the next one)")
     ap.add_argument("--read-par", type=int, default=8)
@@ -548,12 +610,20 @@ def main():
     ap.add_argument("--pace-step", action="store_true",
                     help="loader: with --pace, wait batch/pace seconds after every batch, like a training step (time lost waiting for data is not made up)")
     ap.add_argument("--step-log", action="store_true", help="loader: write steps-<label>.csv with the wait of every batch")
+    ap.add_argument("--batch-digest", action="store_true",
+                    help="loader: write digest-<label>.csv with a CRC-32 of every delivered batch (tests of the input path; costs CPU)")
     ap.add_argument("--max-seconds", type=float, default=0.0, help="loader: end an epoch after this many seconds")
     ap.add_argument("--max-seconds-ends-run", action="store_true",
                     help="loader: --max-seconds ends the run instead of the epoch (a job with --epochs 2 that announces two "
                          "epochs but is observed for a limited time)")
     ap.add_argument("--cache-request-log", action="store_true",
                     help="loader, pipeline cache: write requests-<label>.csv with the timings of every request to the cache server")
+    ap.add_argument("--read-log", action="store_true",
+                    help="loader, pipeline map: write reads-<label>.csv with the start and the time of every file read "
+                         "(two timestamps around the unchanged read operation)")
+    ap.add_argument("--stop-file", default="",
+                    help="loader: end the run as --max-seconds-ends-run does as soon as this file exists (looked for once a "
+                         "second); the logs are written as at a normal end")
     ap.add_argument("--trace", action="store_true", help="train: log every file pull")
     ap.add_argument("--job", default="job0", help="train: job identity written to the trace")
     ap.add_argument("--valid-list", help="train: files of a validation pass after every epoch, read in list order")

@@ -23,7 +23,7 @@ cache of file bytes; it is not a CXL result.
 | `select` | Chooses disjoint random subsets of files not yet read by this project, from a `name,bytes` listing, and records them in a ledger | file lists (`path bytes` per line) |
 | `rawread` | Reads whole files with N threads, no decoding | per-file latency |
 | `stage` | Copies the files of a list to a directory, for example tmpfs, and writes the matching list | file list |
-| `loader` | Runs the input pipeline without a model, GPU hidden; optional fixed consumption rate (`--pace`). With `--pace-step` the consumer waits one step time after every batch and does not make up time lost waiting for data, like a training job (an emulated job; added 2026-11-18 with `--step-log`, `--max-seconds`, and `--start-unix` for this mode). `--max-seconds-ends-run` makes the time limit end the run instead of the epoch (for a job with `--epochs 2` that announces two epochs but is observed for a limited time); `--cache-request-log` writes `requests-<label>.csv` with the timing of every request to the cache server and its parts on the server (both added 2026-11-24) | samples/s, CPU seconds per sample; with `--step-log` the wait of every batch |
+| `loader` | Runs the input pipeline without a model, GPU hidden; optional fixed consumption rate (`--pace`). With `--pace-step` the consumer waits one step time after every batch and does not make up time lost waiting for data, like a training job (an emulated job; added 2026-11-18 with `--step-log`, `--max-seconds`, and `--start-unix` for this mode). `--max-seconds-ends-run` makes the time limit end the run instead of the epoch (for a job with `--epochs 2` that announces two epochs but is observed for a limited time); `--cache-request-log` writes `requests-<label>.csv` with the timing of every request to the cache server and its parts on the server (both added 2026-11-24); `--read-log` (pipeline `map`) writes `reads-<label>.csv` with the start and the time of every file read, taken by two timestamps around the unchanged `tf.io.read_file`, and `--stop-file F` ends the run as the time limit does as soon as the file `F` exists, with all logs written (both added 2026-12-02; in a rehearsal of 40 jobs the 20 jobs with a read log delivered 0.997 of what the 20 without delivered) | samples/s, CPU seconds per sample; with `--step-log` the wait of every batch |
 | `compute` | Repeats the training step on one batch held in memory | step time, samples/s |
 | `train` | Training loop that times, per step, the wait for the next batch and the training step; optional validation pass and access trace | per-step and per-epoch tables, trace |
 
@@ -50,7 +50,19 @@ Input pipelines (`--pipeline`):
   request, and sends epoch and position with every request. With
   `--cache-lookahead 2` it also announces the next epoch's order one epoch
   early, computed from the seed as it will be when that epoch starts; the
-  order it reads in is unchanged (checked on 2026-11-24). Note that the
+  order it reads in is unchanged (checked on 2026-11-24). With
+  `--cache-bypass client` (since 2026-12-01) the job reads a file that the
+  cache bypasses from BeeGFS on its own node instead of receiving it from
+  the cache server (direct bypass, see the cache's README); hits and
+  stored misses come from the server as before, and the batches are the
+  same in the same order (checked with `--batch-digest`, which writes a
+  CRC-32 of every delivered batch of the `loader` to `digest-<label>.csv`).
+  With `--cache-admit client` (since the evening of 2026-12-01) the job
+  also reads a file that the cache stores, and sends it to the cache
+  server (client-side admission); with both options no miss is read by
+  the cache server, and the batches are again the same in the same
+  order. The request log then has a column `client_put_ms`.
+  Note that the
   read stream of `map` and `cache` also decompresses each file: with one
   read stream a request through the cache keeps the stream busy for the
   fetch plus about 35 to 40 ms. Decompression,
