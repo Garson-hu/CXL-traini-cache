@@ -9,7 +9,8 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, os.path.join(ROOT, "simulator"))
 sys.path.insert(0, os.path.join(ROOT, "system"))
 from cachesim import Access  # noqa: E402
-from cc_manager import POLICIES, CacheManager, OnlineLookahead  # noqa: E402
+from cc_manager import (GET_SELF_ADMIT, GET_SELF_BYPASS, KIND_MISS_ADMIT, KIND_MISS_ADMIT_CLIENT, KIND_MISS_BYPASS,  # noqa: E402
+                        KIND_MISS_BYPASS_CLIENT, POLICIES, CacheManager, OnlineLookahead)
 import cc_verify  # noqa: E402
 import crossjob  # noqa: E402
 
@@ -59,6 +60,219 @@ class Decisions(unittest.TestCase):
         t = trace(jobs=5, objects=60, epochs=4, seed=11)
         for delay in (1, 7, 40):
             self.same(t, 6, delay=delay)
+
+
+class DirectBypass(unittest.TestCase):
+    """A client may read bypassed objects itself. That changes who reads, never what is decided."""
+
+    def test_decisions_are_those_of_the_centralized_path_and_of_the_simulator(self):
+        t = trace(jobs=4, objects=90, overlap=0.5, rates=[1, 2, 4, 1], seed=7)
+        for pol in POLICIES:
+            for cap in (1, 12, 30):
+                ref, ref_res, _ = cc_verify.reference(t, pol, cap)
+                central, central_res, m0 = cc_verify.through_manager(t, pol, cap, delay=7)
+                direct, direct_res, m1 = cc_verify.through_manager(t, pol, cap, delay=7, flags=GET_SELF_BYPASS)
+                self.assertEqual(ref, direct, f"{pol} {cap}: decisions differ from the simulator")
+                self.assertEqual(central, direct, f"{pol} {cap}: decisions differ from the centralized path")
+                self.assertEqual(ref_res, direct_res)
+                self.assertEqual(central_res, direct_res)
+                for k in ("accesses", "hits", "admissions", "evictions", "bypasses"):
+                    self.assertEqual(m0.stat[k], m1.stat[k], f"{pol} {cap}: {k}")
+
+    def test_exactly_the_bypassed_requests_are_left_to_the_client(self):
+        t = trace(jobs=3, objects=120, epochs=3, seed=2)
+        for pol in POLICIES:
+            _, _, m = cc_verify.through_manager(t, pol, 24, flags=GET_SELF_BYPASS)
+            kinds = [r[9] for r in m.log]
+            n_bypass = sum(1 for r in m.log if not r[6] and not r[7])       # neither hit nor admitted
+            self.assertEqual(m.stat["bypass_redirected"], n_bypass, pol)
+            self.assertEqual(len(m.backend.redirected), n_bypass, pol)
+            self.assertEqual(kinds.count(KIND_MISS_BYPASS_CLIENT), n_bypass, pol)
+            self.assertEqual(m.backend.server_bypass_reads, [], f"{pol}: the server read a bypassed object")
+            self.assertEqual(kinds.count(KIND_MISS_BYPASS), 0, pol)
+            # without the flag nothing is redirected
+            _, _, m = cc_verify.through_manager(t, pol, 24)
+            self.assertEqual(m.backend.redirected, [], pol)
+            self.assertEqual(len(m.backend.server_bypass_reads), n_bypass, pol)
+
+    def test_clients_with_and_without_the_flag_at_one_server(self):
+        t = trace(jobs=4, objects=80, epochs=3, seed=9)
+        by_job = lambda job: GET_SELF_BYPASS if job % 2 else 0
+        for pol in ("static", "known:epoch"):
+            ref, ref_res, _ = cc_verify.reference(t, pol, 16)
+            got, got_res, m = cc_verify.through_manager(t, pol, 16, delay=3, flags=by_job)
+            self.assertEqual(ref, got, pol)
+            self.assertEqual(ref_res, got_res, pol)
+            for r in m.log:                         # r: time, job, epoch, pos, obj, size, hit, admitted, evictions, kind
+                if not r[6] and not r[7]:
+                    self.assertEqual(r[9], KIND_MISS_BYPASS_CLIENT if r[1] % 2 else KIND_MISS_BYPASS)
+            self.assertTrue(m.backend.redirected and m.backend.server_bypass_reads)
+
+    def test_hits_and_admissions_stay_at_the_server(self):
+        b = Slots.Backend()
+        m = CacheManager("static", 2, 4, [(f"f{i}", 10 + i) for i in range(6)], b)
+        m.register(1, 0, 6, 12)
+        m.announce(1, 0, 0, 6, [0, 1, 2, 0, 3, 1])
+        for pos, obj in enumerate([0, 1, 2, 0, 3, 1]):
+            m.get(100 + pos, 1, 0, pos, obj, GET_SELF_BYPASS)
+            if b.calls[-1][0] == "miss" and b.calls[-1][2] >= 0:
+                m.admitted(obj, b.calls[-1][2], True)
+        # static with two slots: 0 and 1 are admitted (read by the server, with a slot), 2 and 3 are bypassed
+        # (left to the client, with their sizes), the second requests of 0 and 1 are hits from the store
+        self.assertEqual([c[0] for c in b.calls], ["miss", "miss", "redirect", "hit", "redirect", "hit"])
+        self.assertTrue(all(c[2] >= 0 for c in b.calls if c[0] == "miss"))
+        self.assertEqual([c[2] for c in b.calls if c[0] == "redirect"], [12, 13])
+        m.check()
+
+
+class ClientAdmission(unittest.TestCase):
+    """A client may also read an object the cache stores, and send it. Again only who reads changes."""
+
+    BOTH = GET_SELF_BYPASS | GET_SELF_ADMIT
+
+    def test_decisions_are_those_of_the_centralized_path_and_of_the_simulator(self):
+        t = trace(jobs=4, objects=90, overlap=0.5, rates=[1, 2, 4, 1], seed=7)
+        for pol in POLICIES:
+            for cap in (1, 12, 30):
+                ref, ref_res, _ = cc_verify.reference(t, pol, cap)
+                central, central_res, m0 = cc_verify.through_manager(t, pol, cap, delay=7)
+                for flags in (self.BOTH, GET_SELF_ADMIT):
+                    got, got_res, m1 = cc_verify.through_manager(t, pol, cap, delay=7, flags=flags)
+                    self.assertEqual(ref, got, f"{pol} {cap} {flags}: decisions differ from the simulator")
+                    self.assertEqual(central, got, f"{pol} {cap} {flags}: decisions differ from the centralized path")
+                    self.assertEqual(ref_res, got_res)
+                    for k in ("accesses", "hits", "admissions", "evictions", "bypasses"):
+                        self.assertEqual(m0.stat[k], m1.stat[k], f"{pol} {cap} {flags}: {k}")
+                    self.assertEqual(m1.stat["puts_refused"] + m1.stat["puts_timed_out"] + m1.stat["admission_failures"], 0)
+
+    def test_with_both_flags_the_server_reads_no_file(self):
+        t = trace(jobs=3, objects=120, epochs=3, seed=2)
+        for pol in POLICIES:
+            _, _, m = cc_verify.through_manager(t, pol, 24, delay=5, flags=self.BOTH)
+            kinds = [r[9] for r in m.log]
+            n_admit = sum(1 for r in m.log if r[7])
+            self.assertGreater(n_admit, 0, pol)
+            self.assertEqual(len(m.backend.client_admits), n_admit, pol)
+            self.assertEqual(m.stat["admissions_by_client"], n_admit, pol)
+            self.assertEqual(m.stat["puts"], n_admit, f"{pol}: every admission left to a client ends with its PUT")
+            self.assertEqual(kinds.count(KIND_MISS_ADMIT_CLIENT), n_admit, pol)
+            self.assertEqual(kinds.count(KIND_MISS_ADMIT) + kinds.count(KIND_MISS_BYPASS), 0, pol)
+            self.assertEqual(m.backend.server_admit_reads + m.backend.server_bypass_reads, [], f"{pol}: the server read a file")
+            # the admit flag alone: admitted objects by the client, bypassed ones by the server
+            _, _, m = cc_verify.through_manager(t, pol, 24, delay=5, flags=GET_SELF_ADMIT)
+            self.assertEqual(len(m.backend.client_admits), n_admit, pol)
+            self.assertEqual(m.backend.server_admit_reads, [], pol)
+            self.assertEqual(m.backend.redirected, [], pol)
+
+    def test_clients_of_all_kinds_at_one_server(self):
+        t = trace(jobs=6, objects=80, epochs=3, seed=9)
+        by_job = lambda job: (0, GET_SELF_BYPASS, self.BOTH)[job % 3]
+        for pol in ("lru", "known:epoch"):
+            ref, ref_res, _ = cc_verify.reference(t, pol, 16)
+            got, got_res, m = cc_verify.through_manager(t, pol, 16, delay=3, flags=by_job)
+            self.assertEqual(ref, got, pol)
+            self.assertEqual(ref_res, got_res, pol)
+            for r in m.log:                         # r: time, job, epoch, pos, obj, size, hit, admitted, evictions, kind
+                if r[7]:
+                    self.assertEqual(r[9], KIND_MISS_ADMIT_CLIENT if r[1] % 3 == 2 else KIND_MISS_ADMIT)
+            self.assertTrue(m.backend.client_admits and m.backend.server_admit_reads)
+
+    def manager(self, policy="lru", capacity=2, spare=2, objects=8, jobs=2, **kw):
+        self.b = Slots.Backend()
+        self.now = [0.0]
+        m = CacheManager(policy, capacity, capacity + spare, [(f"f{i}", 10 + i) for i in range(objects)], self.b,
+                         clock=lambda: self.now[0], **kw)
+        for j in range(1, jobs + 1):
+            m.register(j, 0, objects, objects)
+            m.announce(j, 0, 0, objects, list(range(objects)))
+        return m
+
+    def test_the_put_completes_the_admission_and_requests_wait_for_it(self):
+        m = self.manager()
+        m.get(100, 1, 0, 0, 0, self.BOTH)            # miss, admitted: the client is told to read and send
+        what, req, slot = self.b.calls[-1]
+        self.assertEqual((what, req), ("client_admit", 100))
+        self.assertEqual(m.client_puts[slot][0], 0)
+        n = len(self.b.calls)
+        m.get(200, 2, 0, 0, 0, self.BOTH)            # the same object from another job: waits for the first client's bytes
+        self.assertEqual(len(self.b.calls), n)
+        self.assertEqual(m.stat["hit_waits"], 1)
+        m.check()
+        m.put(900, 0, slot)                          # the bytes arrive
+        self.assertEqual(self.b.calls[-1], ("store", 900, slot))
+        self.assertNotIn(slot, m.client_puts)
+        self.assertNotIn(0, m.slot_of, "not in the store before the copy has finished")
+        m.admitted(0, slot, True)                    # pulled and copied into the slot
+        self.assertEqual(self.b.calls[-1], ("hit", 200, slot, 4))
+        self.assertEqual(m.slot_of[0], slot)
+        m.hit_done(slot)
+        m.check()
+
+    def test_a_put_that_is_not_expected_is_refused(self):
+        m = self.manager()
+        m.get(100, 1, 0, 0, 0, self.BOTH)
+        slot = self.b.calls[-1][2]
+        m.put(901, 1, slot)                          # another object for that slot
+        self.assertEqual(self.b.calls[-1], ("fail", 901, -116))
+        m.put(902, 0, slot + 1 if slot + 1 < m.nslots else slot - 1)   # the object for another slot
+        self.assertEqual(self.b.calls[-1], ("fail", 902, -116))
+        m.put(903, 0, slot)                          # the expected one
+        self.assertEqual(self.b.calls[-1], ("store", 903, slot))
+        m.put(904, 0, slot)                          # and once more
+        self.assertEqual(self.b.calls[-1], ("fail", 904, -116))
+        self.assertEqual(m.stat["puts_refused"], 3)
+        self.assertEqual(m.stat["puts"], 1)
+        m.admitted(0, slot, True)
+        m.check()
+
+    def test_a_client_that_cannot_read_ends_the_admission(self):
+        m = self.manager()
+        m.get(100, 1, 0, 0, 0, self.BOTH)
+        slot = self.b.calls[-1][2]
+        m.get(200, 2, 0, 0, 0)                       # waits
+        m.put(900, 0, slot, failed=True)
+        self.assertIn(("fail", 900, -5), self.b.calls)
+        self.assertEqual(self.b.calls[-1], ("miss", 200, -1), "the waiting request is read from storage")
+        self.assertIn(slot, m.free)
+        self.assertEqual(m.stat["admission_failures"], 1)
+        m.check()
+
+    def test_a_client_that_never_sends_loses_the_admission(self):
+        m = self.manager(put_timeout=30.0)
+        m.get(100, 1, 0, 0, 0, self.BOTH)
+        slot = self.b.calls[-1][2]
+        m.get(200, 2, 0, 0, 0)                       # waits for the bytes
+        self.now[0] = 29.0
+        m.tick()
+        self.assertIn(slot, m.client_puts, "not given up before the timeout")
+        self.now[0] = 31.0
+        m.tick()
+        self.assertEqual(m.stat["puts_timed_out"], 1)
+        self.assertEqual(self.b.calls[-1], ("miss", 200, -1))
+        self.assertIn(slot, m.free)
+        self.assertFalse(m.client_puts or m.loading or m.waiters)
+        m.check()
+        m.put(900, 0, slot)                          # the client sends after all: too late
+        self.assertEqual(self.b.calls[-1], ("fail", 900, -116))
+        m.check()
+
+    def test_evicted_while_the_client_reads(self):
+        m = self.manager(capacity=1, spare=3, jobs=1)
+        m.get(100, 1, 0, 0, 0, self.BOTH)            # object 0 -> slot a, the client reads
+        a = self.b.calls[-1][2]
+        m.get(101, 1, 0, 1, 1, self.BOTH)            # capacity 1: object 1 evicts object 0
+        b = self.b.calls[-1][2]
+        self.assertEqual(m.orphan, {a: 0})
+        m.check()
+        m.put(900, 0, a)                             # the bytes of object 0 still arrive and are taken
+        self.assertEqual(self.b.calls[-1], ("store", 900, a))
+        m.admitted(0, a, True)                       # after the copy the slot is simply released
+        self.assertIn(a, m.free)
+        self.assertNotIn(0, m.slot_of)
+        m.put(901, 1, b)
+        m.admitted(1, b, True)
+        self.assertEqual(m.slot_of, {1: b})
+        m.check()
 
 
 class ArrayRekeying(unittest.TestCase):
@@ -122,6 +336,12 @@ class Slots(unittest.TestCase):
 
         def miss(self, req, path, size, slot):
             self.calls.append(("miss", req, slot))
+
+        def redirect(self, req, size, slot):
+            self.calls.append(("redirect", req, size) if slot < 0 else ("client_admit", req, slot))
+
+        def store(self, req, slot, size):
+            self.calls.append(("store", req, slot))
 
         def fail(self, req, code):
             self.calls.append(("fail", req, code))

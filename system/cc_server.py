@@ -36,11 +36,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cc_manager import CacheManager, load_catalog  # noqa: E402
 
-EV_GET, EV_CTL, EV_HIT_DONE, EV_MISS_SENT, EV_ADMITTED, EV_PREFETCHED = 1, 2, 3, 4, 5, 6
+EV_GET, EV_CTL, EV_HIT_DONE, EV_MISS_SENT, EV_ADMITTED, EV_PREFETCHED, EV_PUT = 1, 2, 3, 4, 5, 6, 7
+PUT_FAILED = 1                            # flag of a PUT: the client could not read the file
 CTL_NULL, CTL_REGISTER, CTL_ANNOUNCE, CTL_END, CTL_STATS, CTL_SHUTDOWN = 0, 1, 2, 3, 4, 9
 COUNTERS = ("gets", "hits_served", "misses_served", "bytes_from_store", "bytes_from_dram_buffers",
             "bytes_read_from_files", "bytes_copied_into_store", "control_messages", "errors",
-            "prefetches_done", "bytes_read_from_files_by_prefetch")
+            "prefetches_done", "bytes_read_from_files_by_prefetch", "gets_redirected", "bytes_redirected",
+            "gets_redirected_for_admission", "objects_from_clients", "bytes_from_clients")
 
 
 class Event(ctypes.Structure):
@@ -62,6 +64,12 @@ class DataPlane:
 
     def miss(self, req, path, size, slot):
         self.lib.ccs_miss(req, path.encode(), size, slot)
+
+    def redirect(self, req, size, slot):
+        self.lib.ccs_redirect(req, size, slot)
+
+    def store(self, req, slot, size):
+        self.lib.ccs_store(req, slot, size)
 
     def fail(self, req, code):
         self.lib.ccs_fail(req, code)
@@ -111,6 +119,8 @@ def main():
     ap.add_argument("--timeline", type=float, default=0.0, help="write a line of counters to timeline.csv every N seconds (0: off)")
     ap.add_argument("--slots-high-first", action="store_true", help="test: fill the store from its last slot downwards "
                     "(the choice of slot takes no part in any decision)")
+    ap.add_argument("--put-timeout", type=float, default=120.0, help="client-side admission: seconds a client has to send an object "
+                    "it was told to read; after that the admission is given up and its slot released")
     ap.add_argument("--prefetch-par", type=int, default=0, help="prefetch reads in flight (0: no prefetching); known-order policies only")
     ap.add_argument("--prefetch-lead", type=float, default=5.0, help="prefetch window: seconds of a job's announced accesses")
     ap.add_argument("--prefetch-unused", type=int, default=0, help="prefetched files waiting for their first use (0: a quarter of the capacity)")
@@ -158,6 +168,9 @@ def main():
     lib.ccs_hit.argtypes = [ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int]
     lib.ccs_miss.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
     lib.ccs_fail.argtypes = [ctypes.c_uint64, ctypes.c_int64]
+    lib.ccs_redirect.argtypes = [ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64]
+    lib.ccs_store.argtypes = [ctypes.c_uint64, ctypes.c_int64, ctypes.c_int64]
+    lib.ccs_redirect.restype = lib.ccs_store.restype = None
     lib.ccs_prefetch.argtypes = [ctypes.c_int64, ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64]
     lib.ccs_set_prefetch.argtypes = [ctypes.c_int]
     lib.ccs_counters.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
@@ -182,7 +195,8 @@ def main():
             sys.exit("cc_server: --prefetch-par must leave at least half of the workers and of the DRAM buffers to requests")
         pf = dict(par=a.prefetch_par, lead=a.prefetch_lead, unused=a.prefetch_unused or max(a.prefetch_par, a.capacity_slots // 4))
         lib.ccs_set_prefetch(a.prefetch_par)
-    mgr = CacheManager(a.policy, a.capacity_slots, nslots, catalog, DataPlane(lib), clock=lambda: now[0], prefetch=pf)
+    mgr = CacheManager(a.policy, a.capacity_slots, nslots, catalog, DataPlane(lib), clock=lambda: now[0], prefetch=pf,
+                       put_timeout=a.put_timeout)
     if a.slots_high_first:
         mgr.free.reverse()
     timing = dict(io_n=0, io_ns=0, io_max=0, hit_n=0, hit_bulk_ns=0, miss_bulk_ns=0, copy_n=0, copy_ns=0, pf_n=0, pf_io_ns=0, pf_io_max=0)
@@ -235,7 +249,8 @@ def main():
 
     TL_STATS = ("accesses", "hits", "hit_bytes", "bytes", "admissions", "bypasses", "evictions", "hit_waits", "prefetch_issued",
                 "prefetch_done", "prefetch_in_time", "prefetch_late", "prefetch_evicted_unused", "prefetch_declined", "prefetch_passed",
-                "order_gaps", "admissions_without_slot")
+                "order_gaps", "admissions_without_slot", "bypass_redirected", "bypass_redirected_bytes",
+                "admissions_by_client", "puts", "puts_refused", "puts_timed_out", "admission_failures")
     TL_TIMING = ("io_n", "io_ns", "miss_bulk_ns", "hit_n", "hit_bulk_ns", "copy_n", "copy_ns", "pf_n", "pf_io_ns")
     tl, last_tl = None, time.monotonic()
     if a.timeline > 0:                    # cumulative values; differences between lines give rates
@@ -264,7 +279,9 @@ def main():
             ev = evs[k]
             now[0] = ev.t_ns / 1e9
             if ev.type == EV_GET:
-                mgr.get(ev.req, ev.job, ev.epoch, ev.pos, ev.obj)
+                mgr.get(ev.req, ev.job, ev.epoch, ev.pos, ev.obj, ev.op)   # op: the request's flags
+            elif ev.type == EV_PUT:           # a client sends an object it was told to read (client-side admission)
+                mgr.put(ev.req, ev.obj, ev.slot, bool(ev.op & PUT_FAILED))
             elif ev.type == EV_HIT_DONE:
                 timing["hit_n"] += 1
                 timing["hit_bulk_ns"] += ev.ns_bulk

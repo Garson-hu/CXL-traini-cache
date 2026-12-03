@@ -19,8 +19,23 @@ it is admitted the backend reads it into a slot in the background. At most `par`
 at once and at most `unused` prefetched files wait for their first use. Every prefetched file
 ends as used in time, late (requested while its read was running), evicted unused, or unused.
 
-The manager does no I/O. It tells a backend what to do (hit, miss, fail, reply) and is told
-when a transfer or an admission copy has finished. The backend is the data plane
+Direct bypass: a request may say that its client can read a bypassed object from storage
+itself (flag GET_SELF_BYPASS). The manager decides exactly as without the flag. Only what it
+tells the backend differs, and only for a request whose object is neither served from the store
+nor stored: `redirect` (answer with the size, the client reads the file) instead of `miss` with
+no slot (the server reads the file and sends it).
+
+Client-side admission: a request may also say that its client can read an object the cache
+stores (flag GET_SELF_ADMIT). The decision is again the same. For an admitted miss the manager
+then tells the backend `redirect` with the slot (the client reads the file and sends the bytes)
+instead of `miss` with the slot (the server reads it). The client's bytes arrive as a `put`; the
+manager checks that it still expects them for that slot and tells the backend to `store` them.
+From there on the admission ends as every other one (`admitted`). A client that does not send
+within `put_timeout` seconds loses the admission: the slot is released, and requests that waited
+for the object are served from storage.
+
+The manager does no I/O. It tells a backend what to do (hit, miss, redirect, store, fail, reply)
+and is told when a transfer or an admission copy has finished. The backend is the data plane
 (system/cc_server.c, through cc_server.py) or, in tests, a stub.
 """
 import collections
@@ -34,6 +49,10 @@ from crossjob import KnownOrder  # noqa: E402
 
 KIND_HIT, KIND_MISS_ADMIT, KIND_MISS_BYPASS, KIND_HIT_WAITED = 1, 2, 3, 4
 KIND_HIT_PREFETCHED, KIND_HIT_PREFETCH_LATE = 5, 6      # in the manager's log only; clients see 1 and 4
+KIND_MISS_BYPASS_CLIENT = 7                              # bypassed; the client reads the file itself (direct bypass)
+KIND_MISS_ADMIT_CLIENT = 8                               # admitted; the client reads the file and sends it (client-side admission)
+GET_SELF_BYPASS = 1                                      # request flag: the client reads bypassed objects itself
+GET_SELF_ADMIT = 2                                       # request flag: the client reads objects the cache stores, and sends them
 POLICIES = ("static", "lru", "reuse-epoch", "known:epoch", "known:epoch2")
 
 
@@ -97,11 +116,11 @@ class CacheManager:
     (capacity plus spare slots for objects in transit). catalog: list of (path, size)."""
 
     def __init__(self, policy, capacity, nslots, catalog, backend, objects=None, log_accesses=True,
-                 hold_timeout=0.5, clock=time.monotonic, prefetch=None):
+                 hold_timeout=0.5, clock=time.monotonic, prefetch=None, put_timeout=120.0):
         assert policy in POLICIES, policy
         assert 0 < capacity <= nslots
         self.policy_name, self.capacity, self.nslots, self.catalog, self.backend = policy, capacity, nslots, catalog, backend
-        self.clock, self.hold_timeout = clock, hold_timeout
+        self.clock, self.hold_timeout, self.put_timeout = clock, hold_timeout, put_timeout
         self.info = dict(epoch_len={}, objects=objects or len(catalog), jobs=[], first_epoch={},
                          working_set_bytes=objects or len(catalog), mean_size=1, min_size=1, sizes={})
         self.look = OnlineLookahead("epoch2" if policy == "known:epoch2" else "epoch")
@@ -118,6 +137,7 @@ class CacheManager:
         self.loading = {}                   # resident object -> slot its admission copy is going into
         self.orphan = {}                    # slot -> object: a copy still running for an object evicted meanwhile
         self.waiters = collections.defaultdict(list)   # slot -> requests waiting for the copy into it
+        self.client_puts = {}               # slot -> (object, time): client-side admissions whose bytes have not arrived
         self.pins = [0] * nslots            # transfers reading the slot
         self.free = list(range(nslots - 1, -1, -1))
         self.draining = set()               # slots given up by the policy that are still being read
@@ -170,14 +190,14 @@ class CacheManager:
         return st.done
 
     # ------------------------------------------------------------------ requests
-    def get(self, req, job, epoch, pos, obj):
+    def get(self, req, job, epoch, pos, obj, flags=0):
         """A GET arrived. It is processed when all earlier positions of its job have been."""
         st = self.jobs.get(job)
         if st is None or not 0 <= obj < len(self.catalog):
             self.stat["rejected"] += 1
             self.backend.fail(req, -22)
             return
-        st.held[(epoch, pos)] = (req, obj)
+        st.held[(epoch, pos)] = (req, obj, flags)
         if st.held_since is None:
             st.held_since = self.clock()
         self._drain(job)
@@ -207,8 +227,23 @@ class CacheManager:
                 self.stat["order_gaps"] += same[0] - st.next_pos
                 st.next_pos = same[0]
                 self._drain(job)
+        if self.client_puts:                 # a client that was to send an object and did not: the admission fails
+            for slot, (obj, t) in [x for x in self.client_puts.items() if now - x[1][1] > self.put_timeout]:
+                self.stat["puts_timed_out"] += 1
+                self.admitted(obj, slot, False)
 
-    def _process(self, job, st, epoch, pos, req, obj):
+    def _bypass(self, req, obj, size, flags):
+        """The object is neither served from the store nor stored. The client reads the file if it offered to
+        (direct bypass); otherwise the server reads it and sends it. Returns the kind for the log."""
+        if flags & GET_SELF_BYPASS:
+            self.stat["bypass_redirected"] += 1
+            self.stat["bypass_redirected_bytes"] += size
+            self.backend.redirect(req, size, -1)
+            return KIND_MISS_BYPASS_CLIENT
+        self.backend.miss(req, self.catalog[obj][0], size, -1)
+        return KIND_MISS_BYPASS
+
+    def _process(self, job, st, epoch, pos, req, obj, flags=0):
         # The time the policy sees is the time that is logged: seconds since the manager started, to the
         # microsecond. The simulator on the recorded trace then works with exactly the same numbers.
         now = float(f"{self.clock() - self.t0:.6f}")
@@ -247,9 +282,8 @@ class CacheManager:
                     self.stat["prefetch_late"] += 1
                 self.waiters[self.loading[obj]].append((req, size))
             else:                            # resident for the policy, but the bytes never arrived
-                kind = KIND_MISS_BYPASS
                 self.stat["hits_without_data"] += 1
-                self.backend.miss(req, self.catalog[obj][0], size, -1)
+                kind = self._bypass(req, obj, size, flags)
         else:
             admitted = bool(pol.on_miss(i, a))
             if pol.evicted:
@@ -261,20 +295,25 @@ class CacheManager:
             if admitted and not self.free:   # every spare slot is still being read
                 self.stat["admissions_without_slot"] += 1
                 admitted = False             # the policy keeps the object as resident; later hits read storage
-                self.backend.miss(req, self.catalog[obj][0], size, -1)
-                kind = KIND_MISS_BYPASS
+                kind = self._bypass(req, obj, size, flags)
             elif admitted:
                 slot = self.free.pop()
                 assert self.pins[slot] == 0 and slot not in self.draining and slot not in self.orphan, slot
                 self.loading[obj] = slot
                 self.stat["admissions"] += 1
                 self.stat["admission_bytes"] += size
-                kind = KIND_MISS_ADMIT
-                self.backend.miss(req, self.catalog[obj][0], size, slot)
+                if flags & GET_SELF_ADMIT:   # the client reads the file and sends it (client-side admission)
+                    kind = KIND_MISS_ADMIT_CLIENT
+                    self.stat["admissions_by_client"] += 1
+                    self.stat["admissions_by_client_bytes"] += size
+                    self.client_puts[slot] = (obj, self.clock())
+                    self.backend.redirect(req, size, slot)
+                else:
+                    kind = KIND_MISS_ADMIT
+                    self.backend.miss(req, self.catalog[obj][0], size, slot)
             else:
                 self.stat["bypasses"] += 1
-                kind = KIND_MISS_BYPASS
-                self.backend.miss(req, self.catalog[obj][0], size, -1)
+                kind = self._bypass(req, obj, size, flags)
         assert len(pol.resident) <= self.capacity, (len(pol.resident), self.capacity)
         if self.log is not None:
             self.log.append((now, job, epoch, pos, obj, size, int(hit), int(admitted), nevict, kind))
@@ -379,8 +418,25 @@ class CacheManager:
             self.draining.remove(slot)
             self.free.append(slot)
 
+    def put(self, req, obj, slot, failed=False):
+        """A client sends the bytes of an object it was told to read and send (client-side admission), or says
+        that it could not read them. Accepted only while the manager waits for exactly that."""
+        if self.client_puts.get(slot, (None,))[0] != obj:   # never asked for, sent twice, or given up after put_timeout
+            self.stat["puts_refused"] += 1
+            self.backend.fail(req, -116)     # ESTALE
+            return
+        del self.client_puts[slot]
+        if failed:
+            self.stat["puts_failed_at_client"] += 1
+            self.backend.fail(req, -5)       # EIO, as the client reported
+            self.admitted(obj, slot, False)
+            return
+        self.stat["puts"] += 1
+        self.backend.store(req, slot, self.catalog[obj][1])   # ends with admitted()
+
     def admitted(self, obj, slot, ok):
         """The admission copy of obj into slot has finished (ok) or did not happen."""
+        self.client_puts.pop(slot, None)
         if self.loading.get(obj) == slot:
             del self.loading[obj]
             keep = ok
@@ -418,6 +474,7 @@ class CacheManager:
         for obj in list(self.slot_of) + list(self.loading):
             assert obj in pol.resident, obj
         assert all(s in self.loading.values() or s in self.orphan for s in self.waiters), "a request waits for nothing"
+        assert all(self.loading.get(o) == s or self.orphan.get(s) == o for s, (o, _) in self.client_puts.items()), "a client is to fill a slot that is not being loaded"
         assert all(o in pol.resident for o in self.pf), "a prefetched object is tracked after its eviction"
         assert 0 <= self.pf_inflight <= (self.prefetch["par"] if self.prefetch else 0)
         return True

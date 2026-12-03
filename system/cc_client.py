@@ -7,16 +7,28 @@ As a module (used by the training input pipeline):
     c.register(job, seed, epoch_len, total_accesses)
     c.announce(job, epoch, order)            # object identifiers of this epoch, in order
     data, kind = c.get(job, epoch, pos, obj) # bytes of the file; may be called from many threads
+    data, kind = c.get(job, epoch, pos, obj, path=b"/path/of/the/file")   # direct bypass, see below
+    data, kind = c.get(job, epoch, pos, obj, path=..., flags=SELF_BYPASS | SELF_ADMIT)   # and client-side admission
     c.end(job)
+
+Direct bypass: with `path` (the object's file as this node sees it) the client offers to read a
+bypassed object itself. The server decides as always; if the object is neither in the store nor
+to be stored it answers without bytes and the client library reads the file on this node (kind
+7, "miss_bypass_client"). Without `path` the server reads every miss (the centralized path).
+
+Client-side admission: with the flag SELF_ADMIT the client offers the same for an object the
+server stores. The server answers with a slot and no bytes; the client library reads the file on
+this node and sends its bytes to the server, which copies them into the store (kind 8,
+"miss_admit_client"). With both flags no miss is read by the server.
 
 As a program:
 
-    cc_client.py replay --addr-file F --trace T.csv --catalog C [--verify] [--limit N]
+    cc_client.py replay --addr-file F --trace T.csv --catalog C [--verify] [--limit N] [--bypass client] [--admit client]
         Send the accesses of a recorded trace one at a time, in trace order, each as the job that
         made it. Object identifier = position of the object's first appearance in the trace, so
         the catalog must list the files in that order (make_catalog does that).
     cc_client.py load --addr-file F --catalog C --job J --seed S --objects first:count --epochs E
-                      --threads T [--verify] [--start-unix T0] [--out FILE]
+                      --threads T [--verify] [--start-unix T0] [--out FILE] [--bypass client] [--admit client]
         One job: every epoch a seeded permutation of its objects, T requests in flight.
         Prints one JSON line with throughput, latency percentiles, kinds, and mismatches.
     cc_client.py ctl --addr-file F shutdown | dump TAG | reset | stats
@@ -33,14 +45,21 @@ import sys
 import threading
 import time
 
-KIND = {1: "hit", 2: "miss_admit", 3: "miss_bypass", 4: "hit_waited"}
+KIND = {1: "hit", 2: "miss_admit", 3: "miss_bypass", 4: "hit_waited", 7: "miss_bypass_client", 8: "miss_admit_client"}
+SELF_BYPASS, SELF_ADMIT = 1, 2             # request flags: this client reads bypassed objects / objects the cache stores
 CTL_REGISTER, CTL_ANNOUNCE, CTL_END, CTL_STATS, CTL_SHUTDOWN = 1, 2, 3, 4, 9
 
 
 class Res(ctypes.Structure):
     _fields_ = [("kind", ctypes.c_int32), ("buf", ctypes.c_int32), ("ns_client", ctypes.c_uint64),
                 ("ns_srv_total", ctypes.c_uint64), ("ns_srv_wait", ctypes.c_uint64), ("ns_srv_io", ctypes.c_uint64),
-                ("ns_srv_bulk", ctypes.c_uint64)]
+                ("ns_srv_bulk", ctypes.c_uint64), ("ns_local_io", ctypes.c_uint64),   # ns_local_io: this client's file read
+                ("ns_put", ctypes.c_uint64), ("put_ret", ctypes.c_int64)]             # client-side admission: the PUT
+
+
+def miss_flags(bypass="server", admit="server"):
+    """The request flags for who reads a miss: bypass, admit in ('server', 'client')."""
+    return (SELF_BYPASS if bypass == "client" else 0) | (SELF_ADMIT if admit == "client" else 0)
 
 
 def ib_address(dev="ib0"):
@@ -68,6 +87,9 @@ class CacheClient:
         L.ccc_get.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64,
                               ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(Res)]
         L.ccc_get.restype = ctypes.c_int64
+        L.ccc_get3.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_char_p, ctypes.c_int32,
+                               ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(Res)]
+        L.ccc_get3.restype = ctypes.c_int64
         L.ccc_ctl.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
                               ctypes.POINTER(ctypes.c_int64), ctypes.c_int32]
         L.ccc_ctl.restype = ctypes.c_int64
@@ -117,10 +139,16 @@ class CacheClient:
         return self.ctl(CTL_SHUTDOWN)
 
     # -- data
-    def get_raw(self, job, epoch, pos, obj):
-        """Returns (pointer, size, Res). The caller must call release(res.buf)."""
+    def get_raw(self, job, epoch, pos, obj, path=None, flags=SELF_BYPASS):
+        """Returns (pointer, size, Res). The caller must call release(res.buf). path (bytes): the object's file on
+        this node; with it the client reads the file itself where `flags` offer that: SELF_BYPASS if the server
+        bypasses the object (direct bypass), SELF_ADMIT if it stores it (client-side admission; the bytes are then
+        also sent to the server). Without a path the flags are not sent."""
         p, res = ctypes.c_void_p(), Res()
-        n = self.lib.ccc_get(job, epoch, pos, obj, ctypes.byref(p), ctypes.byref(res))
+        if path is None:
+            n = self.lib.ccc_get(job, epoch, pos, obj, ctypes.byref(p), ctypes.byref(res))
+        else:
+            n = self.lib.ccc_get3(job, epoch, pos, obj, path, flags, ctypes.byref(p), ctypes.byref(res))
         if n < 0:
             raise RuntimeError(f"cc_client: GET job {job} epoch {epoch} pos {pos} object {obj} failed ({n})")
         return p, n, res
@@ -128,17 +156,17 @@ class CacheClient:
     def release(self, buf):
         self.lib.ccc_release(buf)
 
-    def get(self, job, epoch, pos, obj):
+    def get(self, job, epoch, pos, obj, path=None, flags=SELF_BYPASS):
         """The bytes of the object, and how it was served (KIND)."""
-        p, n, res = self.get_raw(job, epoch, pos, obj)
+        p, n, res = self.get_raw(job, epoch, pos, obj, path, flags)
         try:
             return ctypes.string_at(p, n), res.kind
         finally:
             self.release(res.buf)
 
-    def get_sum(self, job, epoch, pos, obj):
+    def get_sum(self, job, epoch, pos, obj, path=None, flags=SELF_BYPASS):
         """Size, checksum of the bytes, and the result record, without building a bytes object."""
-        p, n, res = self.get_raw(job, epoch, pos, obj)
+        p, n, res = self.get_raw(job, epoch, pos, obj, path, flags)
         try:
             return n, self.lib.ccc_sum(p, n), res
         finally:
@@ -195,6 +223,8 @@ def cmd_replay(a, c):
     rows = [(j, e, ids.setdefault(o, len(ids))) for j, e, o in rows]
     catalog = load_catalog(a.catalog)
     assert len(catalog) >= len(ids), "the catalog has fewer objects than the trace"
+    flags = miss_flags(a.bypass, a.admit)
+    paths = [p.encode() for p, _ in catalog] if flags else None
     seq = {}
     for j, e, o in rows:
         runs = seq.setdefault(j, [])
@@ -208,21 +238,22 @@ def cmd_replay(a, c):
         epoch_len = sum(len(o) for e, o in runs if e == runs[0][0])
         c.register(a.job_base + j, 0, epoch_len, sum(len(o) for _, o in runs))
     cursor = {j: [0, 0] for j in seq}
-    kinds, bad, t0 = {}, 0, time.time()
+    kinds, bad, bad_puts, t0 = {}, 0, 0, time.time()
     for j, e, o in rows:
         k, p = cursor[j]
         epoch, objs = seq[j][k]
         if p == 0:
             c.announce(a.job_base + j, epoch, objs)
-        n, s, res = c.get_sum(a.job_base + j, epoch, p, o)
+        n, s, res = c.get_sum(a.job_base + j, epoch, p, o, paths[o] if paths else None, flags)
         kinds[res.kind] = kinds.get(res.kind, 0) + 1
+        bad_puts += res.put_ret < 0
         if a.verify and expect[o] != (n, s):
             bad += 1
         cursor[j] = [k + 1, 0] if p + 1 == len(objs) else [k, p + 1]
     for j in seq:
         c.end(a.job_base + j)
-    print(json.dumps(dict(mode="replay", trace=a.trace, accesses=len(rows), objects=len(ids), jobs=len(seq),
-                          verified=bool(a.verify), mismatches=bad, wall_s=round(time.time() - t0, 2),
+    print(json.dumps(dict(mode="replay", trace=a.trace, accesses=len(rows), objects=len(ids), jobs=len(seq), bypass=a.bypass, admit=a.admit,
+                          verified=bool(a.verify), mismatches=bad, puts_not_taken=bad_puts, wall_s=round(time.time() - t0, 2),
                           kinds={KIND[k]: v for k, v in sorted(kinds.items())})))
     return 1 if bad else 0
 
@@ -237,11 +268,14 @@ def cmd_load(a, c):
         first, count = (int(x) for x in a.objects.split(":"))
         objs = list(range(first, first + count))
     expect = file_sums(c, catalog, objs) if a.verify else {}
+    flags = miss_flags(a.bypass, a.admit)
+    paths = {o: catalog[o][0].encode() for o in objs} if flags else None
     c.register(a.job, a.seed, count, count * a.epochs)
     if a.start_unix:
         time.sleep(max(0.0, a.start_unix - time.time()))
     lat, kinds, bad, nbytes, lock = [], {}, [0], [0], threading.Lock()
-    srv = dict(total=0, wait=0, io=0, bulk=0)
+    srv = dict(total=0, wait=0, io=0, bulk=0, client_read=0, client_put=0)
+    bad_puts = [0]
     t_begin = time.time()
     c0 = time.process_time()
     orders = [[objs[i] for i in np.random.default_rng(a.seed * 1000003 + e).permutation(count)] for e in range(a.epochs)]
@@ -266,10 +300,11 @@ def cmd_load(a, c):
                     if d > 0:
                         time.sleep(d)
                 o = order[p]
+                path = paths[o] if paths else None
                 if a.verify:
-                    n, s, res = c.get_sum(a.job, e, p, o)
+                    n, s, res = c.get_sum(a.job, e, p, o, path, flags)
                 else:                      # throughput runs: do not touch the bytes
-                    _, n, res = c.get_raw(a.job, e, p, o)
+                    _, n, res = c.get_raw(a.job, e, p, o, path, flags)
                     c.release(res.buf)
                     s = 0
                 with lock:
@@ -280,6 +315,9 @@ def cmd_load(a, c):
                     srv["wait"] += res.ns_srv_wait
                     srv["io"] += res.ns_srv_io
                     srv["bulk"] += res.ns_srv_bulk
+                    srv["client_read"] += res.ns_local_io
+                    srv["client_put"] += res.ns_put
+                    bad_puts[0] += res.put_ret < 0
                     if a.verify and expect[o] != (n, s):
                         bad[0] += 1
         ts = [threading.Thread(target=work) for _ in range(a.threads)]
@@ -289,8 +327,9 @@ def cmd_load(a, c):
     c.end(a.job)
     n = len(lat)
     hits = [x / 1e6 for x, k in lat if k in (1, 4)]
-    miss = [x / 1e6 for x, k in lat if k in (2, 3)]
-    rec = dict(mode="load", job=a.job, seed=a.seed, host=os.uname().nodename, objects=count, epochs=a.epochs,
+    miss = [x / 1e6 for x, k in lat if k in (2, 3, 7, 8)]
+    rec = dict(mode="load", job=a.job, seed=a.seed, host=os.uname().nodename, objects=count, epochs=a.epochs, bypass=a.bypass,
+               admit=a.admit, puts_not_taken=bad_puts[0],
                threads=a.threads, requests=n, bytes=nbytes[0], wall_s=round(wall, 3), t_begin=t_begin,
                objects_per_s=round(n / wall, 1), gb_per_s=round(nbytes[0] / 1e9 / wall, 4), client_cpu_s=round(cpu, 2),
                verified=bool(a.verify), mismatches=bad[0], kinds={KIND[k]: v for k, v in sorted(kinds.items())},
@@ -329,6 +368,12 @@ def main():
     ap.add_argument("--start-unix", type=float, default=0.0)
     ap.add_argument("--lookahead", type=int, choices=(1, 2), default=1, help="load: epochs of the order announced ahead")
     ap.add_argument("--pace", type=float, default=0.0, help="load: requests per second of the job (0: as fast as possible)")
+    ap.add_argument("--bypass", choices=("server", "client"), default="server",
+                    help="replay, load: who reads an object the cache bypasses: the server (centralized path) or this client "
+                         "from the file system of its own node (direct bypass; the catalog's paths must exist here)")
+    ap.add_argument("--admit", choices=("server", "client"), default="server",
+                    help="replay, load: who reads an object the cache stores: the server, which sends it to this client and "
+                         "stores it, or this client, which then sends it to the server (client-side admission)")
     ap.add_argument("--out")
     a = ap.parse_intermixed_args()
     c = CacheClient(open(a.addr_file).read().strip(), proto=a.proto, lib=a.lib, nbuf=max(16, a.threads))

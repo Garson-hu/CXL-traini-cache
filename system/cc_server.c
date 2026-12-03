@@ -10,6 +10,12 @@
  *   ccs_miss(req, path, size, slot)  a worker reads the file into a pooled DRAM buffer, sends it
  *                                    to the client from that buffer, responds, and then copies
  *                                    it into the slot (slot < 0: do not store)
+ *   ccs_redirect(req, size, slot)    respond with the size and no bytes; the client reads the file
+ *                                    itself (only for requests that offered it). slot < 0: direct
+ *                                    bypass. slot >= 0: client-side admission, the client then sends
+ *                                    the bytes with a PUT, which arrives as an event of its own
+ *   ccs_store(req, slot, size)       answer to such a PUT: pull the bytes from the client into a
+ *                                    pooled DRAM buffer, respond, and copy them into the slot
  *   ccs_fail(req, code)
  * Completions come back as events, so the manager knows when a slot is no longer being read
  * and when an admitted object is in the store.
@@ -23,18 +29,18 @@
 #include <stdatomic.h>
 
 /* ---- what the manager sees (mirrored in cc_manager.py) ---- */
-enum { CCS_EV_GET = 1, CCS_EV_CTL = 2, CCS_EV_HIT_DONE = 3, CCS_EV_MISS_SENT = 4, CCS_EV_ADMITTED = 5, CCS_EV_PREFETCHED = 6 };
+enum { CCS_EV_GET = 1, CCS_EV_CTL = 2, CCS_EV_HIT_DONE = 3, CCS_EV_MISS_SENT = 4, CCS_EV_ADMITTED = 5, CCS_EV_PREFETCHED = 6, CCS_EV_PUT = 7 };
 
 typedef struct {
     int32_t type;
     int32_t job;
     int32_t epoch;
-    int32_t op;     /* CTL: operation */
+    int32_t op;     /* CTL: operation. GET: the request's flags (CC_GET_*). PUT: its flags (CC_PUT_*) */
     int32_t n;      /* CTL: number of ids (read them with ccs_ctl_ids) */
     int32_t status; /* completions: 0, or a negative code */
     uint64_t req;   /* opaque request handle */
     int64_t pos, obj, a, b, c;
-    int64_t slot;   /* completions */
+    int64_t slot;   /* completions. PUT: the slot the client names */
     uint64_t t_ns;  /* monotonic time at which the request arrived (GET, CTL) or the step finished */
     uint64_t ns_io, ns_bulk, ns_copy;
 } ccs_event_t;
@@ -55,7 +61,7 @@ typedef struct req {
     int64_t slot, size;
     char *path;
     bounce_t *b;
-    int stage; /* miss: 0 read and send, 1 copy into the store */
+    int stage; /* miss: 0 read and send, 1 copy into the store; PUT: 2 pull from the client, then 1 */
     int prefetch; /* 1: no client; read the file and copy it into the slot */
     struct req *next;
 } req_t;
@@ -92,8 +98,11 @@ static evnode_t *g_ehead, *g_etail;
 
 /* counters: 0 gets, 1 hits, 2 misses, 3 bytes sent from the store, 4 bytes sent from DRAM buffers,
  * 5 bytes read from files, 6 bytes copied into the store, 7 control messages, 8 errors,
- * 9 prefetches done, 10 bytes read from files by prefetches (not in 5; their copies are in 6) */
-#define CCS_NCOUNTERS 11
+ * 9 prefetches done, 10 bytes read from files by prefetches (not in 5; their copies are in 6),
+ * 11 gets answered without bytes (direct bypass), 12 bytes of those objects (read by the clients),
+ * 13 gets answered without bytes for a client-side admission, 14 objects received from clients (PUT),
+ * 15 their bytes (their copies are in 6) */
+#define CCS_NCOUNTERS 16
 static atomic_ullong g_cnt[CCS_NCOUNTERS];
 
 static void post(const ccs_event_t *ev)
@@ -259,6 +268,41 @@ static void start_bulk(req_t *r, hg_bulk_t local, hg_size_t local_off)
     }
 }
 
+/* A client-side admission: the object's bytes have arrived from the client (or have not). */
+static hg_return_t on_pull(const struct hg_cb_info *info)
+{
+    req_t *r = (req_t *) info->arg;
+    r->out.ns_bulk = cc_now_ns() - r->t_bulk;
+    if (info->ret != HG_SUCCESS) {
+        fprintf(stderr, "cc_server: pulling an object from a client failed (%d)\n", (int) info->ret);
+        atomic_fetch_add(&g_cnt[8], 1);
+        completion_event(r, CCS_EV_ADMITTED, -EIO);
+        bounce_put(r->b);
+        r->b = NULL;
+        respond(r, -EIO, on_respond_final);
+        return HG_SUCCESS;
+    }
+    atomic_fetch_add(&g_cnt[14], 1);
+    atomic_fetch_add(&g_cnt[15], (unsigned long long) r->size);
+    respond(r, r->size, on_respond_then_admit); /* the client has its buffer back; then store */
+    return HG_SUCCESS;
+}
+
+static void start_pull(req_t *r)
+{
+    const struct hg_info *hgi = HG_Get_info(r->h);
+    r->t_bulk = cc_now_ns();
+    hg_return_t hr = HG_Bulk_transfer(g_ctx, on_pull, r, HG_BULK_PULL, hgi->addr, r->in.bulk, 0, r->b->bulk, 0,
+        (hg_size_t) r->size, HG_OP_ID_IGNORE);
+    if (hr != HG_SUCCESS) {
+        struct hg_cb_info fake;
+        memset(&fake, 0, sizeof fake);
+        fake.arg = r;
+        fake.ret = hr;
+        on_pull(&fake);
+    }
+}
+
 /* ---- worker threads: file reads and copies into the store ---- */
 
 /* A prefetch: file -> DRAM buffer -> slot, the path of an admission, without a client. */
@@ -336,6 +380,10 @@ static void work(req_t *r)
         return;
     }
     r->b = bounce_get();
+    if (r->stage == 2) { /* client-side admission: the bytes come from the client, not from the file */
+        start_pull(r);
+        return;
+    }
     uint64_t t = cc_now_ns();
     size_t size = (size_t) r->size, got = 0;
     int fd = open(r->path, O_RDONLY);
@@ -415,6 +463,34 @@ static hg_return_t get_handler(hg_handle_t h)
     ev.epoch = r->in.epoch;
     ev.pos = r->in.pos;
     ev.obj = r->in.obj;
+    ev.op = r->in.flags;
+    ev.req = (uint64_t) (uintptr_t) r;
+    ev.t_ns = r->t0;
+    post(&ev);
+    return HG_SUCCESS;
+}
+
+/* The second half of a client-side admission. The manager decides whether the bytes are still wanted. */
+static hg_return_t put_handler(hg_handle_t h)
+{
+    req_t *r = (req_t *) calloc(1, sizeof *r);
+    r->h = h;
+    r->t0 = cc_now_ns();
+    r->slot = -1;
+    if (HG_Get_input(h, &r->in) != HG_SUCCESS) {
+        fprintf(stderr, "cc_server: HG_Get_input (put) failed\n");
+        HG_Destroy(h);
+        free(r);
+        return HG_SUCCESS;
+    }
+    ccs_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = CCS_EV_PUT;
+    ev.job = r->in.job;
+    ev.epoch = r->in.epoch;
+    ev.obj = r->in.obj;
+    ev.slot = r->in.pos;
+    ev.op = r->in.flags;
     ev.req = (uint64_t) (uintptr_t) r;
     ev.t_ns = r->t0;
     post(&ev);
@@ -523,6 +599,7 @@ int ccs_start(const char *backend, const char *dax_path, uint64_t dax_offset, ui
     if (!g_ctx)
         return -EIO;
     HG_Register_name(g_class, CC_RPC_GET, hg_proc_cc_get_in_t, hg_proc_cc_get_out_t, get_handler);
+    HG_Register_name(g_class, CC_RPC_PUT, hg_proc_cc_get_in_t, hg_proc_cc_get_out_t, put_handler);
     HG_Register_name(g_class, CC_RPC_CTL, hg_proc_cc_ctl_in_t, hg_proc_cc_ctl_out_t, ctl_handler);
 
     char self[256] = "";
@@ -549,7 +626,8 @@ int ccs_start(const char *backend, const char *dax_path, uint64_t dax_offset, ui
     for (int i = 0; i < nbounce; i++) {
         g_bounces[i].buf = region + (uint64_t) i * slot_bytes;
         hg_size_t bsz = (hg_size_t) slot_bytes;
-        if (HG_Bulk_create(g_class, 1, &g_bounces[i].buf, &bsz, HG_BULK_READ_ONLY, &g_bounces[i].bulk) != HG_SUCCESS) {
+        /* read by the NIC for misses the server reads, written by it for objects that clients send */
+        if (HG_Bulk_create(g_class, 1, &g_bounces[i].buf, &bsz, HG_BULK_READWRITE, &g_bounces[i].bulk) != HG_SUCCESS) {
             fprintf(stderr, "cc_server: registering a DRAM buffer failed\n");
             return -EIO;
         }
@@ -653,6 +731,53 @@ void ccs_miss(uint64_t req, const char *path, int64_t size, int64_t slot)
         completion_event(r, CCS_EV_MISS_SENT, -EINVAL);
         if (slot >= 0)
             completion_event(r, CCS_EV_ADMITTED, -EINVAL);
+        respond(r, -EINVAL, on_respond_final);
+        return;
+    }
+    submit(r);
+}
+
+/* The client has offered to read the object itself: respond with its size and no bytes. Nothing is read here.
+ * slot < 0, direct bypass: the object is neither served from the store nor stored, and no event follows.
+ * slot >= 0, client-side admission: the object is to be stored in that slot; the client reads the file and sends
+ * the bytes with a PUT (event CCS_EV_PUT), which the manager answers with ccs_store or ccs_fail. */
+void ccs_redirect(uint64_t req, int64_t size, int64_t slot)
+{
+    req_t *r = (req_t *) (uintptr_t) req;
+    int admit = slot >= 0;
+    r->size = size;
+    r->out.kind = admit ? CC_KIND_MISS_ADMIT_CLIENT : CC_KIND_MISS_BYPASS_CLIENT;
+    r->out.slot = admit ? (int32_t) slot : -1;
+    r->out.ns_wait = cc_now_ns() - r->t0;
+    if (size <= 0 || (uint64_t) size > g_slot_bytes || !(r->in.flags & (admit ? CC_GET_SELF_ADMIT : CC_GET_SELF_BYPASS))
+        || (admit && (uint64_t) slot >= g_nslots)) {
+        atomic_fetch_add(&g_cnt[8], 1);
+        if (admit) { /* the manager waits for this admission: tell it that it does not happen */
+            r->slot = slot;
+            completion_event(r, CCS_EV_ADMITTED, -EINVAL);
+        }
+        respond(r, -EINVAL, on_respond_final);
+        return;
+    }
+    atomic_fetch_add(&g_cnt[admit ? 13 : 11], 1);
+    if (!admit)
+        atomic_fetch_add(&g_cnt[12], (unsigned long long) size);
+    respond(r, size, on_respond_final);
+}
+
+/* Answer to a PUT that the manager expects: take the object's bytes from the client and store them in the slot.
+ * Ends with an event CCS_EV_ADMITTED, as an admission that the server read itself. */
+void ccs_store(uint64_t req, int64_t slot, int64_t size)
+{
+    req_t *r = (req_t *) (uintptr_t) req;
+    r->slot = slot;
+    r->size = size;
+    r->stage = 2;
+    r->out.kind = CC_KIND_MISS_ADMIT_CLIENT;
+    r->out.ns_wait = cc_now_ns() - r->t0;
+    if (size <= 0 || (uint64_t) size > g_slot_bytes || slot < 0 || (uint64_t) slot >= g_nslots) {
+        atomic_fetch_add(&g_cnt[8], 1);
+        completion_event(r, CCS_EV_ADMITTED, -EINVAL);
         respond(r, -EINVAL, on_respond_final);
         return;
     }

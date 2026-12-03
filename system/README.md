@@ -30,11 +30,101 @@ The training harness uses the client through its input pipeline `cache`
 |---|---|---|
 | Hit | store slot → NIC (RDMA) → client buffer | 0 |
 | Miss | BeeGFS → DRAM buffer (worker thread) → NIC → client buffer; the response is sent; then, if the object is admitted, DRAM buffer → store slot (`memcpy`) | 0 before the response, 1 for the admission |
+| Bypassed miss with **direct bypass** (since 2026-12-01, chosen by the client) | the server answers with the object's size and no bytes; the client library reads the file from BeeGFS on its own node into its buffer | none; nothing is read or sent by the server |
+| Admitted miss with **client-side admission** (since 2026-12-01, chosen by the client) | the server answers with the size and a slot and no bytes; the client library reads the file on its own node and sends it: client buffer → NIC → DRAM buffer of the server (the server pulls); the PUT is answered; then DRAM buffer → store slot (`memcpy`) | 1 for the admission; the server reads no file |
 
 The NIC never writes into the store: the store is registered read-only, and
 admission is a CPU copy from DRAM, the combination measured to be free of
 interference in `2026-11-12-remote-cxl-data-path`. The client copies the
 payload once, from its registered buffer into the string TensorFlow gets.
+
+## Direct bypass (since 2026-12-01)
+
+Without it every miss is read by the server machine (the centralized
+path), one BeeGFS client with at most 12 connections to a storage server.
+With it a request that the cache neither serves from the store nor stores
+is read by the job's own node.
+
+- The client sets a flag in its GET (`CC_GET_SELF_BYPASS`; `ccc_get2` with
+  the file's path; `CacheClient.get(..., path=...)`; `cc_client.py load` or
+  `replay --bypass client`; harness option `--cache-bypass client`). The
+  catalog's paths must be readable on the client's node.
+- **The manager decides exactly as without the flag.** Only what it tells
+  the data plane differs, and only for a bypassed request: `redirect`
+  (answer with the size; kind 7, `miss_bypass_client`) instead of a read
+  by the server. Hits, and misses that are stored, are served by the
+  server as before: an admitted miss is still read by the server machine.
+- Both kinds of clients can use one server; the default is the
+  centralized path. The GET message has one more field, so server and
+  client libraries must come from the same build.
+- The summary and the timeline count `bypass_redirected` and
+  `bypass_redirected_bytes`; the data plane counts `gets_redirected` and
+  `bytes_redirected`. The request log of the harness has a column
+  `client_read_ms`.
+- Checked in `2026-12-01-direct-bypass-data-path`: decisions and resident
+  sets equal the centralized path's and the simulator's (unit tests, all
+  policies); 18,432 requests from 20 nodes with every byte verified; the
+  input pipeline delivers the same batches in the same order (CRC of
+  every batch) as direct BeeGFS and as the centralized path. Measured
+  there on cold files with 320 requests in flight: client-side bypass
+  0.78 GB/s, the same as direct BeeGFS reads; the centralized path 0.74
+  GB/s with the slowest storage server held at 12 of its 24 worker
+  threads. The server's answer to a bypassed request takes under 0.1 ms.
+- With direct bypass alone a policy that stores much (known order: 69% of
+  its misses) still sends those reads through the server machine, and a
+  policy that stores nothing more (static pinning once full) sends none.
+  Client-side admission (next section) removes that difference.
+
+## Client-side admission (since the evening of 2026-12-01)
+
+With it an **admitted** miss is read by the job's own node as well, and
+the node sends the bytes to the server. Together with direct bypass no
+miss is read by the server machine: the read path of every cache policy
+is then the path of direct BeeGFS.
+
+- The client sets a second flag in its GET (`CC_GET_SELF_ADMIT`;
+  `ccc_get3` with the file's path and the flags; `CacheClient.get(...,
+  path=..., flags=SELF_BYPASS | SELF_ADMIT)`; `cc_client.py load` or
+  `replay --admit client`; harness option `--cache-admit client`). The
+  two flags are independent.
+- **The manager decides exactly as without the flag.** For an admitted
+  miss it tells the data plane `redirect` with the slot (kind 8,
+  `miss_admit_client`) instead of a read by the server. The client
+  library reads the file into its registered buffer and sends it with the
+  message `cc_put`, inside the same call; the caller gets its bytes
+  whether or not the server takes them.
+- A PUT arrives at the manager as an event (`put`). It is accepted only
+  while the manager waits for exactly that object in that slot;
+  everything else is refused. The server then pulls the bytes into a
+  pooled DRAM buffer, answers, and copies them into the slot; the
+  admission ends as every other one (`admitted`). The NIC does not write
+  into the store.
+- A client that cannot read its file says so in the PUT. A client that
+  never sends loses the admission after `--put-timeout` seconds (120). In
+  both cases the slot is released and requests that waited for the object
+  are read from storage by the server.
+- Counters: `admissions_by_client`, `puts`, `puts_refused`,
+  `puts_timed_out` (summary and timeline); `gets_redirected_for_admission`,
+  `objects_from_clients`, `bytes_from_clients` (data plane). The request
+  log of the harness has a column `client_put_ms`.
+- Server and client libraries must come from the same build
+  (`tmp/build/cxlcache-e013b`).
+- Checked in `2026-12-01-direct-bypass-data-path` (second part):
+  decisions and resident sets equal the centralized path's and the
+  simulator's (unit tests, all policies); 6,120 requests from 20 nodes
+  with every byte verified, hits on objects that clients had sent
+  included; the input pipeline's batches identical to direct BeeGFS; 40
+  emulated jobs on shared files with 6,524 admissions by the jobs, every
+  PUT taken, no file read by the server, decisions equal the simulator.
+  Measured there: at the workload's rate (217 admissions/s) the PUT takes
+  0.34 ms in the median and an admitted miss 0.4 ms more than a bypassed
+  one; unpaced, client-side admission is limited by the server machine's
+  100 Gb/s link (12.2 GB/s; server-side admission 8.6 to 11 GB/s) and
+  costs that machine a quarter to a seventh of the CPU; in a cold mix with
+  320 requests in flight a stored miss waits exactly as long as a direct
+  read (7.5 times as long with server-side admission).
+- Not covered: prefetched files, which the server still reads; a client
+  that is killed between the answer and its PUT (unit tests only).
 
 ## What a job tells the cache
 
@@ -205,7 +295,17 @@ reuse, waiting for a running admission, eviction during a copy, ordering,
 and refusal of unknown jobs; the prefetch window after a burst of first
 requests; the array re-keying against the simulator's per-object pass with
 a pass every 29 requests, also with prefetching and a job that leaves its
-announced order. No server needed. The known-order tests need numpy.
+announced order. Direct bypass (since 2026-12-01): with the flag the
+decisions and resident sets equal those without it and the simulator's,
+exactly the requests that are neither hits nor admitted are left to the
+client, hits and admissions stay at the server, and clients of both kinds
+share a server. Client-side admission (since the evening of 2026-12-01):
+the same equality with both flags and with the admit flag alone; with
+both flags the server reads no file and every admission left to a client
+ends with its PUT; a PUT that is not expected is refused; a client that
+cannot read or never sends ends the admission and frees the slot; an
+object evicted while its client reads. 70 tests. No server needed. The
+known-order tests need numpy.
 
 ## Limits
 
@@ -231,13 +331,25 @@ announced order. No server needed. The known-order tests need numpy.
 - Start-up with long epochs is slow: 40 jobs that announce two epochs of
   524,288 files each kept the manager busy for 40 s (passes of up to 8.5 s)
   before they ran at their rate (`2026-11-24-large-scale-cache-evaluation`).
+  In the main comparison of 2026-11-25: passes of up to 4.65 s (one epoch
+  announced) and 11.43 s (two) in the first 34 s, first batches after up
+  to 15 s and 34 s; none above 0.2 s afterwards. The periodic re-keying
+  ran eight times in running servers at 0.08 to 0.17 s per pass.
 - Every miss and every prefetch is read by the server machine, one BeeGFS
-  client with at most 12 connections to a storage server. Its capacity is
+  client with at most 12 connections to a storage server (since
+  2026-12-01 a client can read bypassed and admitted misses itself, see
+  "Direct bypass" and "Client-side admission"; that is an option of the
+  client, and prefetches still go this way). Its capacity is
   not the limit (12.1 GB/s on data in the storage servers' memory, the
   100 Gb/s link), but when the storage is saturated and other users read as
   well, it received a smaller share than 20 client nodes reading directly
   (0.78 against 0.92 GB/s in one pilot), and its requests queue on the
-  server machine, not at the storage servers.
+  server machine, not at the storage servers. In the main comparison of
+  2026-11-25 (40 emulated jobs, disk counters on five storage servers):
+  1 to 2 requests queued at the storage servers in the cache runs against
+  129 to 141 in the direct runs, 93 to 124 reads in progress on the server
+  machine, and the storage servers' disks read 0% to 11% less than for
+  direct clients (0.71 to 0.79 against 0.79 to 0.80 GB/s).
 - The client assumes the InfiniBand interface is `ib0` and takes the
   first RDMA device under it. Naming the device was needed on c51 and c52
   (two RoCE devices besides the InfiniBand one); why c58, with the same

@@ -66,13 +66,28 @@ class Stub:
     def __init__(self, delay, seed=0):
         self.delay, self.rng, self.queue, self.mgr = delay, random.Random(seed), [], None
         self.req_obj = {}
+        self.redirected, self.server_bypass_reads = [], []    # requests answered without bytes; bypasses read by the server
+        self.client_admits, self.server_admit_reads = [], []  # admissions left to the client (request, slot); read by the server
 
     def hit(self, req, slot, size, kind):
         self.queue.append(("hit", slot, None))
 
     def miss(self, req, path, size, slot):
         if slot >= 0:
+            self.server_admit_reads.append(req)
             self.queue.append(("adm", slot, self.req_obj[req]))
+        else:
+            self.server_bypass_reads.append(req)
+
+    def redirect(self, req, size, slot):
+        if slot < 0:                           # direct bypass: nothing is read or sent, so nothing completes later
+            self.redirected.append(req)
+        else:                                  # client-side admission: the client's PUT arrives later
+            self.client_admits.append((req, slot))
+            self.queue.append(("put", slot, self.req_obj[req]))
+
+    def store(self, req, slot, size):          # the pull from the client and the copy into the slot, done later
+        self.queue.append(("adm", slot, self.req_obj[req]))
 
     def fail(self, req, code):
         raise AssertionError(f"request {req} failed with {code}")
@@ -88,6 +103,9 @@ class Stub:
                 self.mgr.hit_done(slot)
             elif what == "pf":
                 self.mgr.prefetched(obj, slot, True)
+            elif what == "put":                # the request number of a PUT: any that maps to its object
+                self.req_obj[("put", slot)] = obj
+                self.mgr.put(("put", slot), obj, slot)
             else:
                 self.mgr.admitted(obj, slot, True)
 
@@ -103,10 +121,12 @@ def runs_of(accesses):
     return seq
 
 
-def through_manager(accesses, policy, capacity, delay=0, check_every=1, prefetch=None, refresh=None):
+def through_manager(accesses, policy, capacity, delay=0, check_every=1, prefetch=None, refresh=None, flags=0):
     """Replay through the manager. Returns its decisions and resident set. With 'known:epoch2' a job
     announces the next epoch together with the current one, as a job with two-epoch lookahead does.
-    refresh: tests only, the known-order policy's refresh interval in accesses."""
+    refresh: tests only, the known-order policy's refresh interval in accesses.
+    flags: the flags every request carries (cc_manager.GET_SELF_BYPASS: direct bypass; GET_SELF_ADMIT:
+    client-side admission), or a function job -> flags for a mix of clients."""
     info = cachesim.trace_info(accesses)
     nobj = max(a.obj for a in accesses) + 1
     catalog = [(f"object-{o}", 1) for o in range(nobj)]
@@ -135,14 +155,14 @@ def through_manager(accesses, policy, capacity, delay=0, check_every=1, prefetch
                     mgr.announce(a.job, e2, off, len(o2), o2[off:off + 256])
                 told[a.job] += 1
         stub.req_obj[n] = a.obj
-        mgr.get(n, a.job, epoch, p, a.obj)
+        mgr.get(n, a.job, epoch, p, a.obj, flags(a.job) if callable(flags) else flags)
         cursor[a.job] = [k + 1, 0] if p + 1 == len(objs) else [k, p + 1]
         stub.deliver()
         if check_every and n % check_every == 0:
             mgr.check()
     stub.deliver(everything=True)
     mgr.check()
-    assert not mgr.loading and not mgr.orphan and not mgr.draining and not any(mgr.pins), "transfers left over"
+    assert not mgr.loading and not mgr.orphan and not mgr.draining and not any(mgr.pins) and not mgr.client_puts, "transfers left over"
     assert len(mgr.log) == len(accesses), "requests were held back"
     return [(r[6], r[7], r[8]) for r in mgr.log], set(mgr.policy.resident), mgr
 
@@ -169,6 +189,10 @@ def main():
     ap.add_argument("--capacities", default="0.05,0.2,0.4")
     ap.add_argument("--policies", default=",".join(POLICIES))
     ap.add_argument("--delay", type=int, default=0)
+    ap.add_argument("--bypass", choices=("server", "client"), default="server",
+                    help="offline: 'client' sends every request with the direct-bypass flag; the decisions must not change")
+    ap.add_argument("--admit", choices=("server", "client"), default="server",
+                    help="offline: 'client' sends every request with the client-side-admission flag; the decisions must not change")
     ap.add_argument("--limit", type=int, default=0, help="use only the first N accesses")
     ap.add_argument("--prefetch", default="", help="offline: PAR:LEAD_SECONDS:UNUSED; the known-order policies are also run with "
                     "prefetching (no reference exists for that: invariants and the prefetch accounting are checked)")
@@ -187,7 +211,8 @@ def main():
             cap = max(1, int(frac * nobj))
             for pol in args.policies.split(","):
                 ref, ref_res, _ = reference(unit, pol, cap)
-                got, got_res, _ = through_manager(unit, pol, cap, delay=args.delay, check_every=97)
+                got, got_res, _ = through_manager(unit, pol, cap, delay=args.delay, check_every=97,
+                                                  flags=(1 if args.bypass == "client" else 0) | (2 if args.admit == "client" else 0))
                 c = compare(ref, got, ref_res, got_res)
                 bad += c["differing"] + (not c["resident_equal"])
                 print(f"{pol},{frac},{cap},{c['accesses']},{c['hits_sim']},{c['hits_mgr']},{c['admissions_sim']},"

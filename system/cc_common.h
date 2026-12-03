@@ -1,8 +1,19 @@
 /* Shared definitions of the minimal CXL training cache (cc).
  *
  * Wire protocol between training clients and the cache server (Mercury):
- *   cc_get  GET(job, epoch, position, object): the client registers a buffer and sends its bulk
- *           handle; the server pushes the object's bytes into it and then responds.
+ *   cc_get  GET(job, epoch, position, object, flags): the client registers a buffer and sends its
+ *           bulk handle; the server pushes the object's bytes into it and then responds. With the
+ *           flag CC_GET_SELF_BYPASS the client says that it can read a bypassed object from
+ *           storage itself: the server then answers a request that it neither serves from the
+ *           store nor stores with the object's size and kind CC_KIND_MISS_BYPASS_CLIENT, without
+ *           sending bytes ("direct bypass"). With the flag CC_GET_SELF_ADMIT the client says the
+ *           same for an object the server stores ("client-side admission"): the answer is then the
+ *           size, kind CC_KIND_MISS_ADMIT_CLIENT, and the slot; the client reads the file and sends
+ *           its bytes with cc_put. Every decision is taken as without the flags.
+ *   cc_put  the second half of a client-side admission, with the GET's records: pos = the slot
+ *           the server named, bulk = the buffer that holds the object (the server pulls it into a
+ *           DRAM buffer, responds, and copies it into the slot), flags = CC_PUT_FAILED if the
+ *           client could not read the file. Sent for every such answer, so the server never waits.
  *   cc_ctl  small control messages: register a job, announce the order of an epoch, end a job,
  *           read counters, shut the server down.
  *
@@ -29,9 +40,13 @@
 #include <unistd.h>
 
 #define CC_RPC_GET "cc_get"
+#define CC_RPC_PUT "cc_put"
 #define CC_RPC_CTL "cc_ctl"
 #define CC_HUGE (2UL << 20)
 #define CC_CTL_MAX_IDS 256 /* object identifiers per control message; an epoch order is sent in pieces */
+#define CC_GET_SELF_BYPASS 1 /* cc_get_in_t.flags: the client reads bypassed objects from storage itself */
+#define CC_GET_SELF_ADMIT 2  /* the client reads objects the server stores itself, and sends them (cc_put) */
+#define CC_PUT_FAILED 1      /* cc_put: the client could not read the file; no bytes follow */
 
 /* control operations */
 enum {
@@ -48,7 +63,10 @@ enum {
     CC_KIND_HIT = 1,       /* from the store, zero-copy */
     CC_KIND_MISS_ADMIT = 2, /* from storage through a DRAM buffer; the object was admitted */
     CC_KIND_MISS_BYPASS = 3, /* from storage through a DRAM buffer; not admitted */
-    CC_KIND_HIT_WAITED = 4  /* from the store, after waiting for another request's admission of the same object */
+    CC_KIND_HIT_WAITED = 4, /* from the store, after waiting for another request's admission of the same object */
+    /* 5 and 6 are used in the manager's log only (hits on prefetched objects) */
+    CC_KIND_MISS_BYPASS_CLIENT = 7, /* not admitted; no bytes sent: the client reads the file itself (direct bypass) */
+    CC_KIND_MISS_ADMIT_CLIENT = 8   /* admitted; no bytes sent: the client reads the file and sends it (client-side admission) */
 };
 
 static inline uint64_t cc_now_ns(void)
@@ -139,15 +157,16 @@ static inline void cc_pin(const char *cpus)
 typedef struct {
     int32_t job;
     int32_t epoch;
-    int64_t pos;    /* position of this access in the epoch's announced order */
+    int64_t pos;    /* position of this access in the epoch's announced order (cc_put: the slot) */
     int64_t obj;    /* object identifier: line number in the catalog */
+    int32_t flags;  /* CC_GET_* (cc_put: CC_PUT_*) */
     hg_bulk_t bulk; /* the client's buffer */
 } cc_get_in_t;
 
 typedef struct {
-    int64_t ret;       /* bytes sent, or a negative errno-style code */
+    int64_t ret;       /* bytes sent (kinds 7 and 8: the object's size, no bytes sent; cc_put: bytes taken), or a negative errno-style code */
     int32_t kind;      /* CC_KIND_* */
-    int32_t pad;
+    int32_t slot;      /* kind CC_KIND_MISS_ADMIT_CLIENT: the slot to name in cc_put; otherwise unused */
     uint64_t ns_total; /* handler entry to respond */
     uint64_t ns_wait;  /* handler entry to the manager's decision (ordering, lookup, waiting for an admission) */
     uint64_t ns_io;    /* reading the file (misses) */
@@ -174,6 +193,7 @@ static inline hg_return_t hg_proc_cc_get_in_t(hg_proc_t proc, void *data)
     if ((r = hg_proc_int32_t(proc, &in->epoch)) != HG_SUCCESS) return r;
     if ((r = hg_proc_int64_t(proc, &in->pos)) != HG_SUCCESS) return r;
     if ((r = hg_proc_int64_t(proc, &in->obj)) != HG_SUCCESS) return r;
+    if ((r = hg_proc_int32_t(proc, &in->flags)) != HG_SUCCESS) return r;
     return hg_proc_hg_bulk_t(proc, &in->bulk);
 }
 
@@ -183,7 +203,7 @@ static inline hg_return_t hg_proc_cc_get_out_t(hg_proc_t proc, void *data)
     hg_return_t r;
     if ((r = hg_proc_int64_t(proc, &out->ret)) != HG_SUCCESS) return r;
     if ((r = hg_proc_int32_t(proc, &out->kind)) != HG_SUCCESS) return r;
-    if ((r = hg_proc_int32_t(proc, &out->pad)) != HG_SUCCESS) return r;
+    if ((r = hg_proc_int32_t(proc, &out->slot)) != HG_SUCCESS) return r;
     if ((r = hg_proc_uint64_t(proc, &out->ns_total)) != HG_SUCCESS) return r;
     if ((r = hg_proc_uint64_t(proc, &out->ns_wait)) != HG_SUCCESS) return r;
     if ((r = hg_proc_uint64_t(proc, &out->ns_io)) != HG_SUCCESS) return r;
